@@ -114,6 +114,23 @@ function elapsedMs(startMs: number): number {
   return Date.now() - startMs;
 }
 
+/** Liste « participants » pour la BDD / résumé : noms reconnus + libellés pour voix non identifiées. */
+function buildParticipantsFromDiarization(
+  nameMap: Record<string, string>,
+  unknownSpeakers: { speaker_id: string }[],
+): string {
+  const set = new Set<string>();
+  for (const n of Object.values(nameMap)) {
+    const t = n?.trim();
+    if (t) set.add(t);
+  }
+  for (const u of unknownSpeakers) {
+    const id = u.speaker_id?.trim();
+    if (id) set.add(`Voix non identifiée (${id})`);
+  }
+  return [...set].join(', ');
+}
+
 /** Cosinus 0–1 → pourcentage affiché (une décimale), plafonné à 100. */
 function confidenceToPercent(confidence: number | null | undefined): number | null {
   if (confidence == null || typeof confidence !== 'number' || Number.isNaN(confidence)) return null;
@@ -448,7 +465,6 @@ export class MeetingController {
   async createMeeting(
     @UploadedFile() file: Express.Multer.File | undefined,
     @Body('title') title: string,
-    @Body('participants') participants: string,
     @Body('meeting_date') meetingDate: string,
     @Body('user_id') userId: string,
     @Body('category_id') categoryId: string,
@@ -485,7 +501,7 @@ export class MeetingController {
       id: meetingId,
       title: title ?? `Enregistrement ${new Date().toISOString()}`,
       file: filename,
-      participants: participants ?? '',
+      participants: '',
       meeting_date: meetingDate,
       user_id: userId,
       category_id: categoryId,
@@ -610,6 +626,7 @@ export class MeetingController {
         if (pendingSpeakerMatches.length > 0) {
           body.pending_speaker_matches = pendingSpeakerMatches;
         }
+        body.participants = buildParticipantsFromDiarization(nameMap, unknownSpeakers);
 
         this.meetingProgress.emit(meetingId, {
           step: 'transcribe',
@@ -696,7 +713,7 @@ export class MeetingController {
           body.summary = buildSummaryTemplate(
             body.title as string,
             meetingDate,
-            participants ?? '',
+            String(body.participants ?? ''),
             {
               context:    summarizer?.ok ? (summarizer.context    ?? '') : '',
               key_points: summarizer?.ok ? (summarizer.key_points ?? []) : [],
@@ -742,7 +759,7 @@ export class MeetingController {
           id:                          meetingId,
           title:                       (body.title as string) ?? '',
           file:                        filename,
-          participants:                (participants ?? ''),
+          participants:                String(body.participants ?? ''),
           lang:                        (lang ?? 'fr'),
           meetingDate:                 meetingDate,
           userId:                      userId,

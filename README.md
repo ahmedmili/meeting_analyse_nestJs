@@ -7,7 +7,7 @@ Vue d’ensemble du pipeline IA : [../docs/ARCHITECTURE.md](../docs/ARCHITECTURE
 
 | Méthode | Route | Description |
 |--------|--------|-------------|
-| POST | `/meeting` | Créer une réunion (multipart: `audio`, `title`, `participants`, `meeting_date`, `user_id`, `category_id`, `summary_model`, `lang`) |
+| POST | `/meeting` | Créer une réunion (multipart: `audio`, `title`, `meeting_date`, `user_id`, `category_id`, `summary_model`, `lang`, etc.). Le champ **`participants` n’est plus utilisé** : la liste enregistrée (BDD, résumé, PDF) est **dérivée automatiquement** de la diarisation (noms reconnus + libellés du type « Voix non identifiée (SPEAKER_x) »). Un ancien client peut encore envoyer `participants` : il est ignoré. |
 | GET | `/meeting/progress/:id` | Flux SSE de progression du traitement d'une réunion |
 | GET | `/meeting/:id/txt` | Export TXT de la réunion sauvegardée |
 | GET | `/meeting/:id/md` | Export Markdown de la réunion sauvegardée |
