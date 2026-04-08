@@ -23,6 +23,7 @@ export class MeetingsController {
         select: {
           id: true,
           title: true,
+          file: true,
           participants: true,
           meetingDate: true,
           lang: true,

@@ -16,8 +16,8 @@ import {
   Sse,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
-import { existsSync, mkdirSync, writeFileSync } from 'fs';
-import { join } from 'path';
+import { createReadStream, existsSync, mkdirSync, writeFileSync } from 'fs';
+import { basename, join } from 'path';
 import { memoryStorage } from 'multer';
 import { Response } from 'express';
 import { AiService, SpeakerInfo, SpeakerVoiceEmbeddingPipeline } from '../ai/ai.service';
@@ -37,6 +37,18 @@ function ensureStorageDir() {
 }
 
 /** Dérive l'extension du MIME (ex. audio/mp3 -> .mp3) pour respecter le format choisi par le client */
+/** Type MIME pour téléchargement du fichier audio stocké (nom de fichier côté disque). */
+function audioContentTypeFromStoredName(filename: string): string {
+  const ext = ('.' + (filename.split('.').pop() ?? '')).toLowerCase();
+  if (ext === '.mp3' || ext === '.mpeg') return 'audio/mpeg';
+  if (ext === '.wav') return 'audio/wav';
+  if (ext === '.webm') return 'audio/webm';
+  if (ext === '.ogg') return 'audio/ogg';
+  if (ext === '.m4a' || ext === '.mp4') return 'audio/mp4';
+  if (ext === '.flac') return 'audio/flac';
+  return 'application/octet-stream';
+}
+
 function extFromMime(actualFormat: string | undefined): string {
   if (!actualFormat) return '.webm';
   const m = actualFormat.toLowerCase();
@@ -390,6 +402,40 @@ export class MeetingController {
     @Res({ passthrough: true }) res: Response,
   ): Promise<StreamableFile> {
     return this.streamMeetingMd(id, res);
+  }
+
+  /** GET /meeting/:id/audio — fichier audio d’origine (dossier storage). */
+  @Get(':id/audio')
+  async getMeetingAudio(
+    @Param('id') id: string,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<StreamableFile> {
+    const meeting = await this.prisma.meeting.findUnique({
+      where: { id },
+      select: { file: true, title: true },
+    });
+    if (!meeting) throw new NotFoundException(`Réunion introuvable : ${id}`);
+    const raw = (meeting.file ?? '').trim();
+    if (!raw) throw new NotFoundException('Aucun fichier audio pour cette réunion');
+
+    const storedName = basename(raw.replace(/\\/g, '/'));
+    if (!storedName || storedName === '.' || storedName === '..') {
+      throw new NotFoundException('Aucun fichier audio pour cette réunion');
+    }
+    const filePath = join(STORAGE_DIR, storedName);
+    if (!existsSync(filePath)) {
+      throw new NotFoundException('Fichier audio introuvable sur le serveur');
+    }
+
+    const safeTitle = (meeting.title ?? id).replace(/[^a-zA-Z0-9_\- ]/g, '').trim().replace(/ /g, '_') || id;
+    const extFromStored = storedName.includes('.') ? `.${storedName.split('.').pop()}` : '';
+    const downloadName = extFromStored ? `reunion-${safeTitle}${extFromStored}` : `reunion-${safeTitle}`;
+
+    res.set({
+      'Content-Type': audioContentTypeFromStoredName(storedName),
+      'Content-Disposition': `attachment; filename="${downloadName}"`,
+    });
+    return new StreamableFile(createReadStream(filePath));
   }
 
   @Post()

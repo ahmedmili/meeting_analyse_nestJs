@@ -27,6 +27,7 @@ describe('MeetingsController', () => {
       {
         id: 'meeting-1',
         title: 'Test',
+        file: null,
         participants: null,
         meetingDate: null,
         lang: 'fr',
