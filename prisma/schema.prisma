@@ -1,0 +1,52 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Réunions ─────────────────────────────────────────────────────────────────
+
+model Meeting {
+  id                          String   @id
+  title                       String
+  file                        String?
+  participants                String?
+  lang                        String?  @default("fr")
+  meetingDate                 String?  @map("meeting_date")
+  userId                      String?  @map("user_id")
+  categoryId                  String?  @map("category_id")
+  summaryModel                String?  @map("summary_model")
+
+  // Résultats IA
+  transcript                  String?
+  detectedLanguage            String?  @map("detected_language")
+  transcriptProcessingSeconds Float?   @map("transcript_processing_seconds")
+  diarizedTranscript          Json?    @map("diarized_transcript")
+  diarizationSegments         Json?    @map("diarization_segments")
+  summary                     Json?
+  structured                  Json?
+  vadSegments                 Json?    @map("vad_segments")
+  aiCalled                    Boolean? @default(false) @map("ai_called")
+  aiStatus                    String?  @map("ai_status")
+
+  createdAt                   DateTime @default(now()) @map("created_at")
+
+  @@map("meetings")
+}
+
+// ─── Profils vocaux ───────────────────────────────────────────────────────────
+
+model SpeakerProfile {
+  id         String   @id @default(uuid())
+  name       String
+  /// Liste d'embeddings MFCC (vecteurs float 40-dim) pour ce locuteur
+  embeddings Json
+
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt      @map("updated_at")
+
+  @@map("speaker_profiles")
+}

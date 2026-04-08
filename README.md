@@ -8,6 +8,10 @@ Vue d’ensemble du pipeline IA : [../docs/ARCHITECTURE.md](../docs/ARCHITECTURE
 | Méthode | Route | Description |
 |--------|--------|-------------|
 | POST | `/meeting` | Créer une réunion (multipart: `audio`, `title`, `participants`, `meeting_date`, `user_id`, `category_id`, `summary_model`, `lang`) |
+| GET | `/meeting/progress/:id` | Flux SSE de progression du traitement d'une réunion |
+| GET | `/meeting/:id/txt` | Export TXT de la réunion sauvegardée |
+| GET | `/meeting/:id/md` | Export Markdown de la réunion sauvegardée |
+| GET | `/meetings?page=1&limit=10` | Liste paginée des réunions sauvegardées (tri: plus récent d'abord) |
 | GET | `/params/categories` | Liste des catégories |
 | GET | `/params/models` | Liste des modèles de résumé |
 | GET | `/users/search?query=&paginate=&limit=&page=` | Recherche utilisateurs (stub) |
@@ -20,6 +24,15 @@ Les fichiers audio sont enregistrés dans le dossier `storage/` (ou `STORAGE_DIR
 cd backend
 npm install
 ```
+
+## Tests
+
+```bash
+cd backend
+npm test
+```
+
+Suite unitaire minimale (Jest) : `*.spec.ts` sous `src/` (ex. progression meeting, liste paginée).
 
 ## Démarrage
 
@@ -42,6 +55,27 @@ Copier `.env.example` en `.env` et ajuster si besoin :
 - `FRONTEND_ORIGIN` : origine CORS du frontend (défaut http://localhost:4200)
 - `STORAGE_DIR` : dossier de stockage des fichiers (défaut `storage`)
 - `AI_SERVICE_URL` : URL du microservice Python (ex. `http://127.0.0.1:8000`). Si défini, les fichiers WAV envoyés en POST `/meeting` sont envoyés au service Python (POST `/vad`, même format multipart que Postman) ; la réponse inclut `vad_segments` en cas de succès, ou `ai_status: "vad_error"` et `vad_error` en cas d’échec (ex. service Python non démarré).
+
+Pour suivre la progression en temps réel, le frontend peut ouvrir `GET /meeting/progress/:id` (SSE), puis envoyer `client_meeting_id=:id` dans le multipart de `POST /meeting`.
+
+## Observabilité minimale
+
+- `POST /meeting` émet des logs structurés JSON (une ligne par événement) avec `meeting_id`.
+- La réponse inclut `processing_metrics.timings_ms` avec les durées (ms) des étapes:
+  - `vad`
+  - `transcribe_diarize`
+  - `summarize_structured`
+  - `db`
+  - `total`
+
+## Retry automatique (minimal)
+
+- Sur `POST /meeting`, le backend effectue automatiquement **1 retry** sur les appels IA critiques:
+  - `vad`
+  - `transcribe`
+  - `diarize`
+  - `summarize`
+  - `structured`
 
 ## Architecture n-tier (backend + microservice Python)
 

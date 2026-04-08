@@ -1,16 +1,31 @@
 import {
   Controller,
   Post,
+  Get,
+  Param,
+  Res,
   UseInterceptors,
   UploadedFile,
   BadRequestException,
+  NotFoundException,
+  InternalServerErrorException,
   Body,
+  Logger,
+  StreamableFile,
+  MessageEvent,
+  Sse,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { existsSync, mkdirSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { memoryStorage } from 'multer';
+import { Response } from 'express';
 import { AiService } from '../ai/ai.service';
+import { PrismaService } from '../prisma/prisma.service';
+import { PdfService } from '../pdf/pdf.service';
+import { Observable } from 'rxjs';
+import { map } from 'rxjs/operators';
+import { MeetingProgressService } from './meeting-progress.service';
 
 const STORAGE_DIR = process.env.STORAGE_DIR ?? 'storage';
 
@@ -77,9 +92,273 @@ function buildSummaryTemplate(
   };
 }
 
-@Controller('meeting')
+function maxVadEndSeconds(vadSegments: { start_s: number; end_s: number }[] | undefined): number {
+  if (!vadSegments || vadSegments.length === 0) return 0;
+  return vadSegments.reduce((max, seg) => Math.max(max, seg.end_s || 0), 0);
+}
+
+function elapsedMs(startMs: number): number {
+  return Date.now() - startMs;
+}
+
+function safeJsonParse(value: unknown): Record<string, unknown> | null {
+  if (value == null) return null;
+  if (typeof value === 'object') return value as Record<string, unknown>;
+  if (typeof value !== 'string') return null;
+  try {
+    const parsed = JSON.parse(value);
+    return typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function asStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.map((x) => String(x ?? '').trim()).filter(Boolean);
+}
+
+function buildMeetingExportText(meeting: Record<string, unknown>): { txt: string; md: string } {
+  const title = String(meeting.title ?? 'Réunion');
+  const date = String(meeting.meetingDate ?? meeting.meeting_date ?? '');
+  const participants = String(meeting.participants ?? '');
+  const transcript = String(meeting.transcript ?? '');
+
+  const summary = safeJsonParse(meeting.summary);
+  const summaryContext = String(summary?.context ?? '');
+  const summaryPoints = asStringArray(summary?.key_points);
+  const summaryModel = String(summary?.model ?? '');
+
+  const structured = safeJsonParse(meeting.structured);
+  const actions = asStringArray(structured?.actions);
+  const decisions = asStringArray(structured?.decisions);
+
+  const txtParts: string[] = [];
+  txtParts.push(`Titre: ${title}`);
+  if (date) txtParts.push(`Date: ${date}`);
+  if (participants) txtParts.push(`Participants: ${participants}`);
+  if (summaryModel) txtParts.push(`Modele: ${summaryModel}`);
+  txtParts.push('');
+  if (summaryContext) {
+    txtParts.push('Resume');
+    txtParts.push(summaryContext);
+    txtParts.push('');
+  }
+  if (summaryPoints.length > 0) {
+    txtParts.push('Points cles');
+    txtParts.push(...summaryPoints.map((p) => `- ${p}`));
+    txtParts.push('');
+  }
+  if (actions.length > 0) {
+    txtParts.push('Actions');
+    txtParts.push(...actions.map((a) => `- ${a}`));
+    txtParts.push('');
+  }
+  if (decisions.length > 0) {
+    txtParts.push('Decisions');
+    txtParts.push(...decisions.map((d) => `- ${d}`));
+    txtParts.push('');
+  }
+  if (transcript) {
+    txtParts.push('Transcription');
+    txtParts.push(transcript);
+  }
+
+  const mdParts: string[] = [];
+  mdParts.push(`# ${title}`);
+  if (date) mdParts.push(`- **Date**: ${date}`);
+  if (participants) mdParts.push(`- **Participants**: ${participants}`);
+  if (summaryModel) mdParts.push(`- **Modele**: ${summaryModel}`);
+  mdParts.push('');
+  if (summaryContext) {
+    mdParts.push('## Resume');
+    mdParts.push(summaryContext);
+    mdParts.push('');
+  }
+  if (summaryPoints.length > 0) {
+    mdParts.push('## Points cles');
+    mdParts.push(...summaryPoints.map((p) => `- ${p}`));
+    mdParts.push('');
+  }
+  if (actions.length > 0) {
+    mdParts.push('## Actions');
+    mdParts.push(...actions.map((a) => `- ${a}`));
+    mdParts.push('');
+  }
+  if (decisions.length > 0) {
+    mdParts.push('## Decisions');
+    mdParts.push(...decisions.map((d) => `- ${d}`));
+    mdParts.push('');
+  }
+  if (transcript) {
+    mdParts.push('## Transcription');
+    mdParts.push(transcript);
+  }
+
+  return { txt: txtParts.join('\n').trim() + '\n', md: mdParts.join('\n').trim() + '\n' };
+}
+
+async function retryAsync<T>(
+  fn: () => Promise<T>,
+  retries: number,
+  onRetry?: (attempt: number, error: unknown) => void,
+): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await fn();
+    } catch (error: unknown) {
+      lastError = error;
+      if (attempt < retries) onRetry?.(attempt + 1, error);
+    }
+  }
+  throw lastError;
+}
+
+@Controller(['meeting', 'meetings'])
 export class MeetingController {
-  constructor(private readonly aiService: AiService) {}
+  private readonly logger = new Logger(MeetingController.name);
+  private static readonly AI_RETRIES = 1;
+  constructor(
+    private readonly aiService: AiService,
+    private readonly prisma: PrismaService,
+    private readonly pdfService: PdfService,
+    private readonly meetingProgress: MeetingProgressService,
+  ) {}
+
+  private logStructured(
+    level: 'log' | 'warn' | 'error',
+    event: string,
+    meetingId: string,
+    extra: Record<string, unknown> = {},
+  ): void {
+    const payload = {
+      ts: new Date().toISOString(),
+      event,
+      meeting_id: meetingId,
+      ...extra,
+    };
+    const line = JSON.stringify(payload);
+    if (level === 'error') this.logger.error(line);
+    else if (level === 'warn') this.logger.warn(line);
+    else this.logger.log(line);
+  }
+
+  /** GET /meeting/progress/:id — flux SSE de progression d'un traitement meeting */
+  @Sse('progress/:id')
+  progressStream(@Param('id') id: string): Observable<MessageEvent> {
+    return this.meetingProgress.stream(id).pipe(
+      map((event) => ({ data: event }) as MessageEvent),
+    );
+  }
+
+  /** GET /meeting/:id/pdf — génère et retourne le PDF d'une réunion sauvegardée */
+  @Get(':id/pdf')
+  async getMeetingPdf(
+    @Param('id') id: string,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<StreamableFile> {
+    try {
+      const meeting = await this.prisma.meeting.findUnique({ where: { id } });
+      if (!meeting) throw new NotFoundException(`Réunion introuvable : ${id}`);
+
+      const buffer = await this.pdfService.generateMeetingPdf(meeting as Record<string, unknown>);
+      const safeName = (meeting.title ?? id).replace(/[^a-zA-Z0-9_\- ]/g, '').trim().replace(/ /g, '_') || id;
+
+      res.set({
+        'Content-Type':        'application/pdf',
+        'Content-Disposition': `attachment; filename="reunion-${safeName}.pdf"`,
+      });
+      return new StreamableFile(buffer);
+    } catch (e: unknown) {
+      if (e instanceof NotFoundException) {
+        throw e;
+      }
+      const message = e instanceof Error ? e.message : String(e);
+      this.logger.error(`[PDF] Génération échouée pour ${id}: ${message}`, (e as any)?.stack);
+      throw new InternalServerErrorException(`PDF generation failed: ${message}`);
+    }
+  }
+
+  private async streamMeetingTxt(
+    id: string,
+    res: Response,
+  ): Promise<StreamableFile> {
+    const meeting = await this.prisma.meeting.findUnique({ where: { id } });
+    if (!meeting) throw new NotFoundException(`Réunion introuvable : ${id}`);
+    const { txt } = buildMeetingExportText(meeting as Record<string, unknown>);
+    const safeName = (meeting.title ?? id).replace(/[^a-zA-Z0-9_\- ]/g, '').trim().replace(/ /g, '_') || id;
+    res.set({
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Content-Disposition': `attachment; filename="reunion-${safeName}.txt"`,
+    });
+    return new StreamableFile(Buffer.from(txt, 'utf-8'));
+  }
+
+  /** GET /meeting/:id/txt — export texte brut d'une réunion sauvegardée */
+  @Get(':id/txt')
+  async getMeetingTxt(
+    @Param('id') id: string,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<StreamableFile> {
+    return this.streamMeetingTxt(id, res);
+  }
+
+  @Get(':id/text')
+  async getMeetingText(
+    @Param('id') id: string,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<StreamableFile> {
+    return this.streamMeetingTxt(id, res);
+  }
+
+  @Get(':id/export/txt')
+  async getMeetingExportTxt(
+    @Param('id') id: string,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<StreamableFile> {
+    return this.streamMeetingTxt(id, res);
+  }
+
+  private async streamMeetingMd(
+    id: string,
+    res: Response,
+  ): Promise<StreamableFile> {
+    const meeting = await this.prisma.meeting.findUnique({ where: { id } });
+    if (!meeting) throw new NotFoundException(`Réunion introuvable : ${id}`);
+    const { md } = buildMeetingExportText(meeting as Record<string, unknown>);
+    const safeName = (meeting.title ?? id).replace(/[^a-zA-Z0-9_\- ]/g, '').trim().replace(/ /g, '_') || id;
+    res.set({
+      'Content-Type': 'text/markdown; charset=utf-8',
+      'Content-Disposition': `attachment; filename="reunion-${safeName}.md"`,
+    });
+    return new StreamableFile(Buffer.from(md, 'utf-8'));
+  }
+
+  /** GET /meeting/:id/md — export Markdown d'une réunion sauvegardée */
+  @Get(':id/md')
+  async getMeetingMd(
+    @Param('id') id: string,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<StreamableFile> {
+    return this.streamMeetingMd(id, res);
+  }
+
+  @Get(':id/markdown')
+  async getMeetingMarkdown(
+    @Param('id') id: string,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<StreamableFile> {
+    return this.streamMeetingMd(id, res);
+  }
+
+  @Get(':id/export/md')
+  async getMeetingExportMd(
+    @Param('id') id: string,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<StreamableFile> {
+    return this.streamMeetingMd(id, res);
+  }
 
   @Post()
   @UseInterceptors(
@@ -99,10 +378,13 @@ export class MeetingController {
     @Body('lang') lang: string,
     @Body('actual_format') actualFormat: string,
     @Body('format') format: string,
+    @Body('client_meeting_id') clientMeetingId: string,
   ) {
     if (!file || !file.buffer) {
       throw new BadRequestException('Champ "audio" requis');
     }
+    const requestStartMs = Date.now();
+    const timingsMs: Record<string, number> = {};
 
     ensureStorageDir();
     const ext = extFromMime(actualFormat || format);
@@ -111,7 +393,12 @@ export class MeetingController {
     const filePath = join(STORAGE_DIR, filename);
     writeFileSync(filePath, file.buffer);
 
-    const meetingId = `meeting-${unique}`;
+    const meetingId = (clientMeetingId ?? '').trim() || `meeting-${unique}`;
+    this.logStructured('log', 'meeting_received', meetingId, {
+      file: filename,
+      audio_bytes: file.buffer.length,
+    });
+    this.meetingProgress.emit(meetingId, { step: 'received', message: 'Audio reçu' });
     const body: Record<string, unknown> = {
       meeting_id: meetingId,
       id: meetingId,
@@ -128,7 +415,20 @@ export class MeetingController {
     const extLower = ext.toLowerCase();
     const aiSupportedExt = ['.wav', '.webm', '.mp3', '.ogg', '.m4a', '.flac', '.mp4'];
     if (this.aiService.isAvailable() && aiSupportedExt.includes(extLower)) {
-      const vad = await this.aiService.runVadWithBuffer(file.buffer, filename);
+      this.meetingProgress.emit(meetingId, { step: 'vad', message: 'Analyse VAD en cours' });
+      const vadStartMs = Date.now();
+      const vad = await retryAsync(
+        () => this.aiService.runVadWithBuffer(file.buffer, filename),
+        MeetingController.AI_RETRIES,
+        (attempt, error) => {
+          this.logStructured('warn', 'ai_retry', meetingId, {
+            stage: 'vad',
+            attempt,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        },
+      );
+      timingsMs.vad = elapsedMs(vadStartMs);
       body.ai_called = true;
       if (vad?.ok && vad.vad_segments) {
         body.vad_segments = vad.vad_segments;
@@ -137,35 +437,116 @@ export class MeetingController {
         const effectiveLang = ['fr', 'en', 'ar'].includes(langParam) ? langParam : 'fr';
 
         // Transcription et diarisation en parallèle
+        const useChunking = maxVadEndSeconds(vad.vad_segments) > 30 * 60;
+
+        this.meetingProgress.emit(meetingId, {
+          step: 'transcribe_diarize',
+          message: useChunking
+            ? 'Transcription chunkée et diarisation en cours'
+            : 'Transcription et diarisation en cours',
+        });
+        const transcribeDiarizeStartMs = Date.now();
         const [transcribe, diarize] = await Promise.all([
-          this.aiService.runTranscribeWithBuffer(file.buffer, filename, effectiveLang !== 'fr' ? effectiveLang : undefined),
-          this.aiService.runDiarize(file.buffer, filename),
+          retryAsync(
+            () => this.aiService.runTranscribeWithBuffer(
+              file.buffer,
+              filename,
+              effectiveLang !== 'fr' ? effectiveLang : undefined,
+              useChunking ? vad.vad_segments : undefined,
+            ),
+            MeetingController.AI_RETRIES,
+            (attempt, error) => {
+              this.logStructured('warn', 'ai_retry', meetingId, {
+                stage: 'transcribe',
+                attempt,
+                error: error instanceof Error ? error.message : String(error),
+              });
+            },
+          ),
+          retryAsync(
+            () => this.aiService.runDiarize(file.buffer, filename),
+            MeetingController.AI_RETRIES,
+            (attempt, error) => {
+              this.logStructured('warn', 'ai_retry', meetingId, {
+                stage: 'diarize',
+                attempt,
+                error: error instanceof Error ? error.message : String(error),
+              });
+            },
+          ),
         ]);
+        timingsMs.transcribe_diarize = elapsedMs(transcribeDiarizeStartMs);
 
         if (diarize?.ok && diarize.diarization_segments) {
           body.diarization_segments = diarize.diarization_segments;
         }
 
+        // Construire la map SPEAKER_X → nom connu + liste des inconnus
+        const speakerInfo = diarize?.ok ? (diarize.speaker_info ?? {}) : {};
+        const nameMap: Record<string, string> = {};
+        const unknownSpeakers: { speaker_id: string; embedding: number[] }[] = [];
+        for (const [spkId, info] of Object.entries(speakerInfo)) {
+          if (info.name) {
+            nameMap[spkId] = info.name;
+          } else {
+            unknownSpeakers.push({ speaker_id: spkId, embedding: info.embedding ?? [] });
+          }
+        }
+        if (unknownSpeakers.length > 0) {
+          body.unknown_speakers = unknownSpeakers;
+        }
+
         if (transcribe?.ok && transcribe.full_text !== undefined) {
-          body.transcript = transcribe.full_text;
+          const transcriptText = transcribe.full_text;
+          body.transcript = transcriptText;
           body.detected_language = transcribe.detected_language;
           body.transcript_processing_seconds = transcribe.processing_time_seconds;
+          if (transcribe.chunking?.enabled) {
+            body.transcript_chunking = transcribe.chunking;
+          }
 
-          // Fusion transcript + locuteurs
+          // Fusion transcript + locuteurs (avec noms résolus si disponibles)
           if (diarize?.ok && diarize.diarization_segments && transcribe.segments) {
-            body.diarized_transcript = mergeDiarizedTranscript(
+            const rawMerged = mergeDiarizedTranscript(
               transcribe.segments,
               diarize.diarization_segments,
             );
+            body.diarized_transcript = rawMerged.map((seg) => ({
+              ...seg,
+              speaker: nameMap[seg.speaker] ?? seg.speaker,
+            }));
           } else {
             body.transcript_segments = transcribe.segments;
           }
 
           // Résumé + sortie structurée en parallèle
+          this.meetingProgress.emit(meetingId, { step: 'summarize', message: 'Résumé et extraction structurée en cours' });
+          const summarizeStartMs = Date.now();
           const [summarizer, structured] = await Promise.all([
-            this.aiService.runSummarize(transcribe.full_text, effectiveLang),
-            this.aiService.runStructured(transcribe.full_text, effectiveLang),
+            retryAsync(
+              () => this.aiService.runSummarize(transcriptText, effectiveLang),
+              MeetingController.AI_RETRIES,
+              (attempt, error) => {
+                this.logStructured('warn', 'ai_retry', meetingId, {
+                  stage: 'summarize',
+                  attempt,
+                  error: error instanceof Error ? error.message : String(error),
+                });
+              },
+            ),
+            retryAsync(
+              () => this.aiService.runStructured(transcriptText, effectiveLang),
+              MeetingController.AI_RETRIES,
+              (attempt, error) => {
+                this.logStructured('warn', 'ai_retry', meetingId, {
+                  stage: 'structured',
+                  attempt,
+                  error: error instanceof Error ? error.message : String(error),
+                });
+              },
+            ),
           ]);
+          timingsMs.summarize_structured = elapsedMs(summarizeStartMs);
 
           const summaryModelUsed = summarizer?.ok && summarizer.model_used ? summarizer.model_used : 'none';
           body.summary = buildSummaryTemplate(
@@ -202,6 +583,70 @@ export class MeetingController {
         : !aiSupportedExt.includes(extLower)
           ? `format ${ext} not supported for AI (use wav, webm, mp3, ogg, m4a)`
           : 'no file path';
+    }
+
+    // Sauvegarde en base PostgreSQL (non-bloquant : erreur DB ne fait pas échouer la réponse)
+    try {
+      const dbStartMs = Date.now();
+      await this.prisma.meeting.upsert({
+        where: { id: meetingId },
+        create: {
+          id:                          meetingId,
+          title:                       (body.title as string) ?? '',
+          file:                        filename,
+          participants:                (participants ?? ''),
+          lang:                        (lang ?? 'fr'),
+          meetingDate:                 meetingDate,
+          userId:                      userId,
+          categoryId:                  categoryId,
+          summaryModel:                summaryModel,
+          transcript:                  (body.transcript as string | undefined),
+          detectedLanguage:            (body.detected_language as string | undefined),
+          transcriptProcessingSeconds: (body.transcript_processing_seconds as number | undefined),
+          diarizedTranscript:          (body.diarized_transcript as object | undefined),
+          diarizationSegments:         (body.diarization_segments as object | undefined),
+          summary:                     (body.summary as object | undefined),
+          structured:                  (body.structured as object | undefined),
+          vadSegments:                 (body.vad_segments as object | undefined),
+          aiCalled:                    (body.ai_called as boolean | undefined),
+          aiStatus:                    (body.ai_status as string | undefined),
+        },
+        update: {
+          transcript:                  (body.transcript as string | undefined),
+          detectedLanguage:            (body.detected_language as string | undefined),
+          transcriptProcessingSeconds: (body.transcript_processing_seconds as number | undefined),
+          diarizedTranscript:          (body.diarized_transcript as object | undefined),
+          diarizationSegments:         (body.diarization_segments as object | undefined),
+          summary:                     (body.summary as object | undefined),
+          structured:                  (body.structured as object | undefined),
+          vadSegments:                 (body.vad_segments as object | undefined),
+          aiCalled:                    (body.ai_called as boolean | undefined),
+          aiStatus:                    (body.ai_status as string | undefined),
+        },
+      });
+      timingsMs.db = elapsedMs(dbStartMs);
+      timingsMs.total = elapsedMs(requestStartMs);
+      body.processing_metrics = { timings_ms: timingsMs };
+      this.logStructured('log', 'meeting_saved', meetingId, {
+        ai_called: body.ai_called ?? false,
+        ai_status: body.ai_status ?? null,
+        timings_ms: timingsMs,
+      });
+      this.meetingProgress.emit(meetingId, { step: 'saved', message: 'Réunion sauvegardée', done: true });
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e);
+      const code = (e as any)?.code ?? '';
+      const meta = (e as any)?.meta ?? {};
+      this.logger.error(`[DB] Sauvegarde échouée pour ${meetingId} — ${code} ${msg}`, (e as any)?.stack);
+      body.db_error = `${code} ${msg} ${JSON.stringify(meta)}`;
+      timingsMs.total = elapsedMs(requestStartMs);
+      body.processing_metrics = { timings_ms: timingsMs };
+      this.logStructured('error', 'meeting_save_failed', meetingId, {
+        code,
+        error: msg,
+        timings_ms: timingsMs,
+      });
+      this.meetingProgress.emit(meetingId, { step: 'error', message: 'Erreur pendant la sauvegarde', done: true });
     }
 
     return body;

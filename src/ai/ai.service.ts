@@ -29,6 +29,11 @@ export interface TranscribeResponse {
   segments?: TranscriptSegment[];
   detected_language?: string;
   processing_time_seconds?: number;
+  chunking?: {
+    enabled: boolean;
+    strategy?: string;
+    chunks_used?: number;
+  };
   error?: string;
 }
 
@@ -46,9 +51,36 @@ export interface DiarizeSegment {
   speaker: string;
 }
 
+export interface SpeakerInfo {
+  name: string | null;
+  profile_id: string | null;
+  confidence: number | null;
+  embedding: number[];
+}
+
 export interface DiarizeResponse {
   ok: boolean;
   diarization_segments?: DiarizeSegment[];
+  speaker_info?: Record<string, SpeakerInfo>;
+  error?: string;
+}
+
+export interface SpeakerProfile {
+  id: string;
+  name: string;
+  created_at?: string;
+}
+
+export interface SpeakersListResponse {
+  ok: boolean;
+  speakers?: SpeakerProfile[];
+  error?: string;
+}
+
+export interface RegisterSpeakerResponse {
+  ok: boolean;
+  profile_id?: string;
+  name?: string;
   error?: string;
 }
 
@@ -152,6 +184,7 @@ export class AiService {
     buffer: Buffer,
     filename: string,
     lang?: string,
+    vadSegments?: VadSegment[],
   ): Promise<TranscribeResponse | null> {
     if (!this.baseUrl) return null;
     if (!AiService.isAudioSupportedForAi(filename)) return null;
@@ -162,6 +195,9 @@ export class AiService {
       const form = new FormData();
       const mime = this._mimeFromExt(path.extname(filename));
       form.append('audio', new Blob([new Uint8Array(buffer)], { type: mime }), filename);
+      if (vadSegments && vadSegments.length > 0) {
+        form.append('vad_segments_json', JSON.stringify(vadSegments));
+      }
       const res = await fetch(url.toString(), { method: 'POST', body: form });
       if (!res.ok) {
         const text = await res.text();
@@ -271,6 +307,52 @@ export class AiService {
       const err = e instanceof Error ? e.message : String(e);
       console.log('[AI] Python Structured exception:', err);
       return { ok: false, error: err };
+    }
+  }
+
+  /** Liste tous les profils vocaux enregistrés. */
+  async getSpeakers(): Promise<SpeakersListResponse | null> {
+    if (!this.baseUrl) return null;
+    try {
+      const res = await fetch(`${this.baseUrl}/api/speakers`);
+      return (await res.json()) as SpeakersListResponse;
+    } catch (e) {
+      console.log('[AI] getSpeakers exception:', e instanceof Error ? e.message : String(e));
+      return null;
+    }
+  }
+
+  /** Enregistre un profil vocal (nom + embedding MFCC). */
+  async registerSpeaker(
+    name: string,
+    embedding: number[],
+    profileId?: string,
+  ): Promise<RegisterSpeakerResponse | null> {
+    if (!this.baseUrl) return null;
+    try {
+      const body: Record<string, unknown> = { name, embedding };
+      if (profileId) body['profile_id'] = profileId;
+      const res = await fetch(`${this.baseUrl}/api/speakers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      return (await res.json()) as RegisterSpeakerResponse;
+    } catch (e) {
+      console.log('[AI] registerSpeaker exception:', e instanceof Error ? e.message : String(e));
+      return null;
+    }
+  }
+
+  /** Supprime un profil vocal. */
+  async deleteSpeaker(profileId: string): Promise<{ ok: boolean } | null> {
+    if (!this.baseUrl) return null;
+    try {
+      const res = await fetch(`${this.baseUrl}/api/speakers/${profileId}`, { method: 'DELETE' });
+      return (await res.json()) as { ok: boolean };
+    } catch (e) {
+      console.log('[AI] deleteSpeaker exception:', e instanceof Error ? e.message : String(e));
+      return null;
     }
   }
 
