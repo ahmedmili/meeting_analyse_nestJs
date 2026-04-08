@@ -20,12 +20,13 @@ import { existsSync, mkdirSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { memoryStorage } from 'multer';
 import { Response } from 'express';
-import { AiService } from '../ai/ai.service';
+import { AiService, SpeakerInfo, SpeakerVoiceEmbeddingPipeline } from '../ai/ai.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { PdfService } from '../pdf/pdf.service';
 import { Observable } from 'rxjs';
 import { map } from 'rxjs/operators';
 import { MeetingProgressService } from './meeting-progress.service';
+import { enrichSpeakerInfoFromPrisma } from './speaker-match.util';
 
 const STORAGE_DIR = process.env.STORAGE_DIR ?? 'storage';
 
@@ -99,6 +100,37 @@ function maxVadEndSeconds(vadSegments: { start_s: number; end_s: number }[] | un
 
 function elapsedMs(startMs: number): number {
   return Date.now() - startMs;
+}
+
+/** Cosinus 0–1 → pourcentage affiché (une décimale), plafonné à 100. */
+function confidenceToPercent(confidence: number | null | undefined): number | null {
+  if (confidence == null || typeof confidence !== 'number' || Number.isNaN(confidence)) return null;
+  const pct = Math.round(confidence * 1000) / 10;
+  return Math.min(100, Math.max(0, pct));
+}
+
+/** Niveau « voix » pour le client : ai = pyannote, classic_ml = MFCC + sklearn, fallback = repli. */
+function voiceTierFromPipeline(
+  p: string | null | undefined,
+): 'ai' | 'classic_ml' | 'fallback' | null {
+  if (!p) return null;
+  if (p === 'ai_pyannote') return 'ai';
+  if (p === 'python_mfcc') return 'classic_ml';
+  if (p === 'fallback_single') return 'fallback';
+  return null;
+}
+
+function firstVoicePipeline(info: Record<string, SpeakerInfo>): SpeakerVoiceEmbeddingPipeline | null {
+  for (const v of Object.values(info)) {
+    const p = v.voice_embedding_pipeline;
+    if (p === 'ai_pyannote' || p === 'python_mfcc' || p === 'fallback_single') return p;
+  }
+  return null;
+}
+
+/** Profil nommé : Nest (Prisma) si enrichissement API, sinon Python (historique / défaut). */
+function namedProfileMatchLayer(info: SpeakerInfo): 'python' | 'nest' {
+  return info.profile_match_source === 'nest' ? 'nest' : 'python';
 }
 
 function safeJsonParse(value: unknown): Record<string, unknown> | null {
@@ -248,7 +280,7 @@ export class MeetingController {
   @Sse('progress/:id')
   progressStream(@Param('id') id: string): Observable<MessageEvent> {
     return this.meetingProgress.stream(id).pipe(
-      map((event) => ({ data: event }) as MessageEvent),
+      map((event) => ({ data: JSON.stringify(event) }) as MessageEvent),
     );
   }
 
@@ -398,7 +430,10 @@ export class MeetingController {
       file: filename,
       audio_bytes: file.buffer.length,
     });
-    this.meetingProgress.emit(meetingId, { step: 'received', message: 'Audio reçu' });
+    this.meetingProgress.emit(meetingId, {
+      step: 'received',
+      message: 'Votre enregistrement a bien été reçu.',
+    });
     const body: Record<string, unknown> = {
       meeting_id: meetingId,
       id: meetingId,
@@ -415,7 +450,10 @@ export class MeetingController {
     const extLower = ext.toLowerCase();
     const aiSupportedExt = ['.wav', '.webm', '.mp3', '.ogg', '.m4a', '.flac', '.mp4'];
     if (this.aiService.isAvailable() && aiSupportedExt.includes(extLower)) {
-      this.meetingProgress.emit(meetingId, { step: 'vad', message: 'Analyse VAD en cours' });
+      this.meetingProgress.emit(meetingId, {
+        step: 'vad',
+        message: 'Nous repérons les moments où il y a de la parole dans l’enregistrement…',
+      });
       const vadStartMs = Date.now();
       const vad = await retryAsync(
         () => this.aiService.runVadWithBuffer(file.buffer, filename),
@@ -436,65 +474,121 @@ export class MeetingController {
         const langParam = (lang ?? '').trim().toLowerCase();
         const effectiveLang = ['fr', 'en', 'ar'].includes(langParam) ? langParam : 'fr';
 
-        // Transcription et diarisation en parallèle
         const useChunking = maxVadEndSeconds(vad.vad_segments) > 30 * 60;
+        const transcribeDiarizeStartMs = Date.now();
 
         this.meetingProgress.emit(meetingId, {
-          step: 'transcribe_diarize',
-          message: useChunking
-            ? 'Transcription chunkée et diarisation en cours'
-            : 'Transcription et diarisation en cours',
+          step: 'who_speaks',
+          message: 'Nous analysons qui parle, et à quel moment, tout au long de l’enregistrement…',
         });
-        const transcribeDiarizeStartMs = Date.now();
-        const [transcribe, diarize] = await Promise.all([
-          retryAsync(
-            () => this.aiService.runTranscribeWithBuffer(
-              file.buffer,
-              filename,
-              effectiveLang !== 'fr' ? effectiveLang : undefined,
-              useChunking ? vad.vad_segments : undefined,
-            ),
-            MeetingController.AI_RETRIES,
-            (attempt, error) => {
-              this.logStructured('warn', 'ai_retry', meetingId, {
-                stage: 'transcribe',
-                attempt,
-                error: error instanceof Error ? error.message : String(error),
-              });
-            },
-          ),
-          retryAsync(
-            () => this.aiService.runDiarize(file.buffer, filename),
-            MeetingController.AI_RETRIES,
-            (attempt, error) => {
-              this.logStructured('warn', 'ai_retry', meetingId, {
-                stage: 'diarize',
-                attempt,
-                error: error instanceof Error ? error.message : String(error),
-              });
-            },
-          ),
-        ]);
-        timingsMs.transcribe_diarize = elapsedMs(transcribeDiarizeStartMs);
+        const diarize = await retryAsync(
+          () => this.aiService.runDiarize(file.buffer, filename),
+          MeetingController.AI_RETRIES,
+          (attempt, error) => {
+            this.logStructured('warn', 'ai_retry', meetingId, {
+              stage: 'diarize',
+              attempt,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          },
+        );
 
         if (diarize?.ok && diarize.diarization_segments) {
           body.diarization_segments = diarize.diarization_segments;
         }
 
-        // Construire la map SPEAKER_X → nom connu + liste des inconnus
-        const speakerInfo = diarize?.ok ? (diarize.speaker_info ?? {}) : {};
+        let speakerInfo: Record<string, SpeakerInfo> = diarize?.ok
+          ? { ...(diarize.speaker_info as Record<string, SpeakerInfo> | undefined) }
+          : {};
+        if (diarize?.ok && Object.keys(speakerInfo).length > 0) {
+          this.meetingProgress.emit(meetingId, {
+            step: 'match_names',
+            message:
+              'Nous comparons ces voix avec les personnes que vous avez déjà identifiées lors d’enregistrements précédents…',
+          });
+          speakerInfo = await enrichSpeakerInfoFromPrisma(this.prisma, speakerInfo);
+        }
+        if (diarize?.ok && Object.keys(speakerInfo).length > 0) {
+          const vp = firstVoicePipeline(speakerInfo);
+          body.speaker_matching = {
+            voice_embedding_pipeline: vp,
+            voice_tier: voiceTierFromPipeline(vp),
+          };
+        }
         const nameMap: Record<string, string> = {};
-        const unknownSpeakers: { speaker_id: string; embedding: number[] }[] = [];
+        const unknownSpeakers: {
+          speaker_id: string;
+          embedding: number[];
+          voice_embedding_pipeline: SpeakerVoiceEmbeddingPipeline | null;
+          voice_tier: ReturnType<typeof voiceTierFromPipeline>;
+          profile_match_source: null;
+        }[] = [];
+        const pendingSpeakerMatches: {
+          speaker_id: string;
+          suggested_name: string;
+          profile_id: string | null;
+          match_percent: number | null;
+          embedding: number[];
+          profile_match_source: 'python' | 'nest';
+          voice_embedding_pipeline: SpeakerVoiceEmbeddingPipeline | null;
+          voice_tier: ReturnType<typeof voiceTierFromPipeline>;
+        }[] = [];
         for (const [spkId, info] of Object.entries(speakerInfo)) {
+          const vPipe = info.voice_embedding_pipeline ?? null;
+          const vTier = voiceTierFromPipeline(vPipe);
           if (info.name) {
             nameMap[spkId] = info.name;
+            pendingSpeakerMatches.push({
+              speaker_id: spkId,
+              suggested_name: info.name,
+              profile_id: info.profile_id ?? null,
+              match_percent: confidenceToPercent(info.confidence),
+              embedding: Array.isArray(info.embedding) ? info.embedding : [],
+              profile_match_source: namedProfileMatchLayer(info),
+              voice_embedding_pipeline: vPipe,
+              voice_tier: vTier,
+            });
           } else {
-            unknownSpeakers.push({ speaker_id: spkId, embedding: info.embedding ?? [] });
+            unknownSpeakers.push({
+              speaker_id: spkId,
+              embedding: info.embedding ?? [],
+              voice_embedding_pipeline: vPipe,
+              voice_tier: vTier,
+              profile_match_source: null,
+            });
           }
         }
         if (unknownSpeakers.length > 0) {
           body.unknown_speakers = unknownSpeakers;
         }
+        if (pendingSpeakerMatches.length > 0) {
+          body.pending_speaker_matches = pendingSpeakerMatches;
+        }
+
+        this.meetingProgress.emit(meetingId, {
+          step: 'transcribe',
+          message: useChunking
+            ? 'Nous écoutons l’enregistrement par parties et transcrivons tout le contenu parlé…'
+            : 'Nous écoutons l’enregistrement et transcrivons tout ce qui a été dit…',
+        });
+        const transcribe = await retryAsync(
+          () =>
+            this.aiService.runTranscribeWithBuffer(
+              file.buffer,
+              filename,
+              effectiveLang !== 'fr' ? effectiveLang : undefined,
+              useChunking ? vad.vad_segments : undefined,
+            ),
+          MeetingController.AI_RETRIES,
+          (attempt, error) => {
+            this.logStructured('warn', 'ai_retry', meetingId, {
+              stage: 'transcribe',
+              attempt,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          },
+        );
+        timingsMs.transcribe_diarize = elapsedMs(transcribeDiarizeStartMs);
 
         if (transcribe?.ok && transcribe.full_text !== undefined) {
           const transcriptText = transcribe.full_text;
@@ -519,33 +613,37 @@ export class MeetingController {
             body.transcript_segments = transcribe.segments;
           }
 
-          // Résumé + sortie structurée en parallèle
-          this.meetingProgress.emit(meetingId, { step: 'summarize', message: 'Résumé et extraction structurée en cours' });
           const summarizeStartMs = Date.now();
-          const [summarizer, structured] = await Promise.all([
-            retryAsync(
-              () => this.aiService.runSummarize(transcriptText, effectiveLang),
-              MeetingController.AI_RETRIES,
-              (attempt, error) => {
-                this.logStructured('warn', 'ai_retry', meetingId, {
-                  stage: 'summarize',
-                  attempt,
-                  error: error instanceof Error ? error.message : String(error),
-                });
-              },
-            ),
-            retryAsync(
-              () => this.aiService.runStructured(transcriptText, effectiveLang),
-              MeetingController.AI_RETRIES,
-              (attempt, error) => {
-                this.logStructured('warn', 'ai_retry', meetingId, {
-                  stage: 'structured',
-                  attempt,
-                  error: error instanceof Error ? error.message : String(error),
-                });
-              },
-            ),
-          ]);
+          this.meetingProgress.emit(meetingId, {
+            step: 'summary',
+            message: 'Nous rédigeons une synthèse lisible de la réunion…',
+          });
+          const summarizer = await retryAsync(
+            () => this.aiService.runSummarize(transcriptText, effectiveLang),
+            MeetingController.AI_RETRIES,
+            (attempt, error) => {
+              this.logStructured('warn', 'ai_retry', meetingId, {
+                stage: 'summarize',
+                attempt,
+                error: error instanceof Error ? error.message : String(error),
+              });
+            },
+          );
+          this.meetingProgress.emit(meetingId, {
+            step: 'highlights',
+            message: 'Nous repérons les points importants, les actions à suivre et les décisions…',
+          });
+          const structured = await retryAsync(
+            () => this.aiService.runStructured(transcriptText, effectiveLang),
+            MeetingController.AI_RETRIES,
+            (attempt, error) => {
+              this.logStructured('warn', 'ai_retry', meetingId, {
+                stage: 'structured',
+                attempt,
+                error: error instanceof Error ? error.message : String(error),
+              });
+            },
+          );
           timingsMs.summarize_structured = elapsedMs(summarizeStartMs);
 
           const summaryModelUsed = summarizer?.ok && summarizer.model_used ? summarizer.model_used : 'none';
@@ -585,6 +683,10 @@ export class MeetingController {
           : 'no file path';
     }
 
+    this.meetingProgress.emit(meetingId, {
+      step: 'saving',
+      message: 'Nous enregistrons la réunion et le compte-rendu dans votre espace…',
+    });
     // Sauvegarde en base PostgreSQL (non-bloquant : erreur DB ne fait pas échouer la réponse)
     try {
       const dbStartMs = Date.now();
@@ -632,7 +734,11 @@ export class MeetingController {
         ai_status: body.ai_status ?? null,
         timings_ms: timingsMs,
       });
-      this.meetingProgress.emit(meetingId, { step: 'saved', message: 'Réunion sauvegardée', done: true });
+      this.meetingProgress.emit(meetingId, {
+        step: 'saved',
+        message: 'C’est terminé : votre réunion est enregistrée.',
+        done: true,
+      });
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
       const code = (e as any)?.code ?? '';
@@ -646,7 +752,11 @@ export class MeetingController {
         error: msg,
         timings_ms: timingsMs,
       });
-      this.meetingProgress.emit(meetingId, { step: 'error', message: 'Erreur pendant la sauvegarde', done: true });
+      this.meetingProgress.emit(meetingId, {
+        step: 'error',
+        message: 'L’enregistrement n’a pas pu être sauvegardé. Vous pouvez réessayer.',
+        done: true,
+      });
     }
 
     return body;

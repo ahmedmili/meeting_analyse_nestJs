@@ -51,11 +51,25 @@ export interface DiarizeSegment {
   speaker: string;
 }
 
+/** Où le rapprochement avec un profil enregistré a été fait. */
+export type SpeakerProfileMatchSource = 'python' | 'nest';
+
+/**
+ * Pipeline Python ayant produit l’empreinte / la diarisation :
+ * - ai_pyannote : modèle neuronal pyannote
+ * - python_mfcc : MFCC + clustering (scikit-learn)
+ * - fallback_single : repli un seul locuteur
+ */
+export type SpeakerVoiceEmbeddingPipeline = 'ai_pyannote' | 'python_mfcc' | 'fallback_single';
+
 export interface SpeakerInfo {
   name: string | null;
   profile_id: string | null;
   confidence: number | null;
   embedding: number[];
+  /** Service Python (fichier JSON ou PostgreSQL côté Python) */
+  profile_match_source?: SpeakerProfileMatchSource | null;
+  voice_embedding_pipeline?: SpeakerVoiceEmbeddingPipeline | null;
 }
 
 export interface DiarizeResponse {
@@ -251,7 +265,8 @@ export class AiService {
   async runDiarize(buffer: Buffer, filename: string): Promise<DiarizeResponse | null> {
     if (!this.baseUrl) return null;
     if (!AiService.isAudioSupportedForAi(filename)) return null;
-    const url = `${this.baseUrl}/diarize`;
+    // `/api/diarize` renvoie diarization_segments + speaker_info (embeddings + match profils Python)
+    const url = `${this.baseUrl}/api/diarize`;
     console.log('[AI] Appel Python Diarize:', url, 'fichier:', filename);
     try {
       const form = new FormData();
