@@ -60,22 +60,158 @@ function extFromMime(actualFormat: string | undefined): string {
   return '.webm';
 }
 
-/** Assigne un locuteur à chaque segment Whisper par recouvrement maximal. */
+/**
+ * Assigne un locuteur à chaque segment Whisper.
+ * 1) Recouvrement temporel maximal avec la diarisation.
+ * 2) Si recouvrement nul (échelle / micro-coupures) : locuteur dont l’intervalle contient le milieu du segment,
+ *    sinon celui dont le centre temporel est le plus proche — évite d’attribuer par défaut SPEAKER_0 à tout.
+ */
 function mergeDiarizedTranscript(
   transcriptSegments: { start: number; end: number; text: string }[],
   diarizationSegments: { start_s: number; end_s: number; speaker: string }[],
-): { start: number; end: number; text: string; speaker: string }[] {
-  return transcriptSegments.map((seg) => {
-    let bestSpeaker = 'SPEAKER_0';
-    let bestOverlap = 0;
+): {
+  start: number;
+  end: number;
+  text: string;
+  speaker: string;
+  speaker_conflict: boolean;
+  speaker_confidence: number;
+  speaker_assignment: 'default' | 'overlap' | 'midpoint' | 'nearest';
+}[] {
+  function splitTextIntoClauses(text: string): string[] {
+    const t = (text ?? '').trim();
+    if (!t) return [];
+    const parts = t.match(/[^.!?…]+[.!?…]?/g);
+    if (!parts) return [t];
+    return parts.map((p) => p.trim()).filter((p) => p.length > 0);
+  }
+
+  function assignSpeakerForWindow(
+    start: number,
+    end: number,
+  ): {
+    speaker: string;
+    speaker_conflict: boolean;
+    speaker_confidence: number;
+    speaker_assignment: 'default' | 'overlap' | 'midpoint' | 'nearest';
+  } {
+    const windowDuration = Math.max(0.001, end - start);
+    const overlapBySpeaker = new Map<string, number>();
     for (const d of diarizationSegments) {
-      const overlap = Math.max(0, Math.min(seg.end, d.end_s) - Math.max(seg.start, d.start_s));
-      if (overlap > bestOverlap) {
-        bestOverlap = overlap;
-        bestSpeaker = d.speaker;
+      const overlap = Math.max(0, Math.min(end, d.end_s) - Math.max(start, d.start_s));
+      if (overlap > 0) {
+        overlapBySpeaker.set(d.speaker, (overlapBySpeaker.get(d.speaker) ?? 0) + overlap);
       }
     }
-    return { ...seg, speaker: bestSpeaker };
+
+    if (overlapBySpeaker.size > 0) {
+      const sorted = [...overlapBySpeaker.entries()]
+        .map(([speaker, value]) => ({ speaker, value }))
+        .sort((a, b) => b.value - a.value);
+      const first = sorted[0]?.value ?? 0;
+      const second = sorted[1]?.value ?? 0;
+      const confidence = Math.max(0, Math.min(1, first / windowDuration));
+      const ambiguousByRatio = first > 0 ? second / first >= 0.75 : false;
+      const lowConfidence = confidence < 0.55;
+      return {
+        speaker: sorted[0]?.speaker ?? diarizationSegments[0].speaker,
+        speaker_conflict: ambiguousByRatio || lowConfidence,
+        speaker_confidence: Number(confidence.toFixed(3)),
+        speaker_assignment: 'overlap',
+      };
+    }
+
+    const mid = (start + end) / 2;
+    for (const d of diarizationSegments) {
+      if (mid >= d.start_s && mid <= d.end_s) {
+        return {
+          speaker: d.speaker,
+          speaker_conflict: true,
+          speaker_confidence: 0.35,
+          speaker_assignment: 'midpoint',
+        };
+      }
+    }
+
+    let nearest = diarizationSegments[0].speaker;
+    let bestDist = Number.POSITIVE_INFINITY;
+    for (const d of diarizationSegments) {
+      const dMid = (d.start_s + d.end_s) / 2;
+      const dist = Math.abs(mid - dMid);
+      if (dist < bestDist) {
+        bestDist = dist;
+        nearest = d.speaker;
+      }
+    }
+    return {
+      speaker: nearest,
+      speaker_conflict: true,
+      speaker_confidence: 0.2,
+      speaker_assignment: 'nearest',
+    };
+  }
+
+  if (!diarizationSegments.length) {
+    return transcriptSegments.map((seg) => ({
+      ...seg,
+      speaker: 'SPEAKER_0',
+      speaker_conflict: true,
+      speaker_confidence: 0,
+      speaker_assignment: 'default',
+    }));
+  }
+
+  return transcriptSegments.flatMap((seg) => {
+    const segDuration = Math.max(0.001, seg.end - seg.start);
+    const overlapBySpeaker = new Map<string, number>();
+    for (const d of diarizationSegments) {
+      const overlap = Math.max(0, Math.min(seg.end, d.end_s) - Math.max(seg.start, d.start_s));
+      if (overlap > 0) {
+        overlapBySpeaker.set(d.speaker, (overlapBySpeaker.get(d.speaker) ?? 0) + overlap);
+      }
+    }
+
+    const sortedOverlaps = [...overlapBySpeaker.entries()]
+      .map(([speaker, value]) => ({ speaker, value }))
+      .sort((a, b) => b.value - a.value);
+    const first = sortedOverlaps[0]?.value ?? 0;
+    const second = sortedOverlaps[1]?.value ?? 0;
+    const multiSpeakerLikely = first > 0 && second / first >= 0.35;
+
+    // If the ASR segment likely contains multiple speakers, split by clauses and
+    // assign each clause using diarization overlaps over its interpolated time window.
+    const clauses = splitTextIntoClauses(seg.text);
+    if (multiSpeakerLikely && clauses.length >= 2 && segDuration >= 2.5) {
+      const totalChars = Math.max(1, clauses.reduce((acc, c) => acc + c.length, 0));
+      let cursor = seg.start;
+      const out: {
+        start: number;
+        end: number;
+        text: string;
+        speaker: string;
+        speaker_conflict: boolean;
+        speaker_confidence: number;
+        speaker_assignment: 'default' | 'overlap' | 'midpoint' | 'nearest';
+      }[] = [];
+
+      for (let i = 0; i < clauses.length; i++) {
+        const clause = clauses[i];
+        const ratio = clause.length / totalChars;
+        const next = i === clauses.length - 1 ? seg.end : cursor + segDuration * ratio;
+        const assign = assignSpeakerForWindow(cursor, next);
+        out.push({
+          start: Number(cursor.toFixed(2)),
+          end: Number(next.toFixed(2)),
+          text: clause,
+          ...assign,
+        });
+        cursor = next;
+      }
+      return out;
+    }
+
+    const assign = assignSpeakerForWindow(seg.start, seg.end);
+    return [{ ...seg, ...assign }];
   });
 }
 
@@ -530,19 +666,19 @@ export class MeetingController {
       );
       timingsMs.vad = elapsedMs(vadStartMs);
       body.ai_called = true;
-      if (vad?.ok && vad.vad_segments) {
+      if (vad?.ok && vad.vad_segments && vad.vad_segments.length > 0) {
         body.vad_segments = vad.vad_segments;
         body.ai_status = 'vad_ok';
         const langParam = (lang ?? '').trim().toLowerCase();
         const effectiveLang = ['fr', 'en', 'ar'].includes(langParam) ? langParam : 'fr';
 
         const useChunking = maxVadEndSeconds(vad.vad_segments) > 30 * 60;
-        const transcribeDiarizeStartMs = Date.now();
 
         this.meetingProgress.emit(meetingId, {
           step: 'who_speaks',
           message: 'Nous analysons qui parle, et à quel moment, tout au long de l’enregistrement…',
         });
+        const diarizeStartMs = Date.now();
         const diarize = await retryAsync(
           () => this.aiService.runDiarize(file.buffer, filename),
           MeetingController.AI_RETRIES,
@@ -554,6 +690,7 @@ export class MeetingController {
             });
           },
         );
+        timingsMs.diarize = elapsedMs(diarizeStartMs);
 
         if (diarize?.ok && diarize.diarization_segments) {
           body.diarization_segments = diarize.diarization_segments;
@@ -634,12 +771,13 @@ export class MeetingController {
             ? 'Nous écoutons l’enregistrement par parties et transcrivons tout le contenu parlé…'
             : 'Nous écoutons l’enregistrement et transcrivons tout ce qui a été dit…',
         });
+        const transcribeStartMs = Date.now();
         const transcribe = await retryAsync(
           () =>
             this.aiService.runTranscribeWithBuffer(
               file.buffer,
               filename,
-              effectiveLang !== 'fr' ? effectiveLang : undefined,
+              effectiveLang,
               useChunking ? vad.vad_segments : undefined,
             ),
           MeetingController.AI_RETRIES,
@@ -651,82 +789,117 @@ export class MeetingController {
             });
           },
         );
-        timingsMs.transcribe_diarize = elapsedMs(transcribeDiarizeStartMs);
+        timingsMs.transcribe = elapsedMs(transcribeStartMs);
+        timingsMs.transcribe_diarize = (timingsMs.diarize ?? 0) + (timingsMs.transcribe ?? 0);
 
-        if (transcribe?.ok && transcribe.full_text !== undefined) {
-          const transcriptText = transcribe.full_text;
-          body.transcript = transcriptText;
+        if (transcribe?.ok) {
+          let transcriptText = (transcribe.full_text ?? '').trim();
+          if (!transcriptText && transcribe.segments?.length) {
+            transcriptText = transcribe.segments
+              .map((s) => (s.text ?? '').trim())
+              .filter((t) => t.length > 0)
+              .join(' ')
+              .trim();
+          }
+
           body.detected_language = transcribe.detected_language;
           body.transcript_processing_seconds = transcribe.processing_time_seconds;
           if (transcribe.chunking?.enabled) {
             body.transcript_chunking = transcribe.chunking;
           }
 
-          // Fusion transcript + locuteurs (avec noms résolus si disponibles)
-          if (diarize?.ok && diarize.diarization_segments && transcribe.segments) {
-            const rawMerged = mergeDiarizedTranscript(
-              transcribe.segments,
-              diarize.diarization_segments,
+          if (transcriptText.length > 0) {
+            body.transcript = transcriptText;
+
+            // Fusion transcript + locuteurs (avec noms résolus si disponibles)
+            if (diarize?.ok && diarize.diarization_segments && transcribe.segments) {
+              const rawMerged = mergeDiarizedTranscript(
+                transcribe.segments,
+                diarize.diarization_segments,
+              );
+              body.diarized_transcript = rawMerged.map((seg) => ({
+                ...seg,
+                speaker_id: seg.speaker,
+                speaker: nameMap[seg.speaker] ?? seg.speaker,
+              }));
+            } else {
+              body.transcript_segments = transcribe.segments;
+            }
+
+            const summarizeStartMs = Date.now();
+            this.meetingProgress.emit(meetingId, {
+              step: 'summary',
+              message: 'Nous rédigeons une synthèse lisible de la réunion…',
+            });
+            const summarizer = await retryAsync(
+              () => this.aiService.runSummarize(transcriptText, effectiveLang),
+              MeetingController.AI_RETRIES,
+              (attempt, error) => {
+                this.logStructured('warn', 'ai_retry', meetingId, {
+                  stage: 'summarize',
+                  attempt,
+                  error: error instanceof Error ? error.message : String(error),
+                });
+              },
             );
-            body.diarized_transcript = rawMerged.map((seg) => ({
-              ...seg,
-              speaker: nameMap[seg.speaker] ?? seg.speaker,
-            }));
+            this.meetingProgress.emit(meetingId, {
+              step: 'highlights',
+              message: 'Nous repérons les points importants, les actions à suivre et les décisions…',
+            });
+            const structured = await retryAsync(
+              () => this.aiService.runStructured(transcriptText, effectiveLang),
+              MeetingController.AI_RETRIES,
+              (attempt, error) => {
+                this.logStructured('warn', 'ai_retry', meetingId, {
+                  stage: 'structured',
+                  attempt,
+                  error: error instanceof Error ? error.message : String(error),
+                });
+              },
+            );
+            timingsMs.summarize_structured = elapsedMs(summarizeStartMs);
+
+            const pySummaryOk = summarizer?.ok === true;
+            let summaryModelUsed =
+              pySummaryOk && summarizer?.model_used ? summarizer.model_used : 'none';
+            let summaryContext = pySummaryOk ? (summarizer.context ?? '') : '';
+            let summaryKeyPoints = pySummaryOk ? (summarizer.key_points ?? []) : [];
+            if (transcriptText.length > 0 && !pySummaryOk) {
+              if (!summaryContext.trim()) {
+                summaryContext =
+                  transcriptText.slice(0, 2000) + (transcriptText.length > 2000 ? '…' : '');
+              }
+              if (summaryKeyPoints.length === 0) {
+                summaryKeyPoints = [
+                  summarizer?.error
+                    ? `Synthèse automatique indisponible : ${summarizer.error}`
+                    : 'Synthèse automatique indisponible — extrait brut du transcript ci-dessus.',
+                ];
+              }
+              summaryModelUsed = summarizer?.error ? 'erreur_synthese' : 'extrait_transcript';
+            }
+            body.summary = buildSummaryTemplate(
+              body.title as string,
+              meetingDate,
+              String(body.participants ?? ''),
+              {
+                context:    summaryContext,
+                key_points: summaryKeyPoints,
+              },
+              summaryModelUsed,
+            );
+
+            if (structured?.ok) {
+              body.structured = {
+                key_points: structured.key_points ?? [],
+                actions:    structured.actions ?? [],
+                decisions:  structured.decisions ?? [],
+              };
+            }
           } else {
             body.transcript_segments = transcribe.segments;
-          }
-
-          const summarizeStartMs = Date.now();
-          this.meetingProgress.emit(meetingId, {
-            step: 'summary',
-            message: 'Nous rédigeons une synthèse lisible de la réunion…',
-          });
-          const summarizer = await retryAsync(
-            () => this.aiService.runSummarize(transcriptText, effectiveLang),
-            MeetingController.AI_RETRIES,
-            (attempt, error) => {
-              this.logStructured('warn', 'ai_retry', meetingId, {
-                stage: 'summarize',
-                attempt,
-                error: error instanceof Error ? error.message : String(error),
-              });
-            },
-          );
-          this.meetingProgress.emit(meetingId, {
-            step: 'highlights',
-            message: 'Nous repérons les points importants, les actions à suivre et les décisions…',
-          });
-          const structured = await retryAsync(
-            () => this.aiService.runStructured(transcriptText, effectiveLang),
-            MeetingController.AI_RETRIES,
-            (attempt, error) => {
-              this.logStructured('warn', 'ai_retry', meetingId, {
-                stage: 'structured',
-                attempt,
-                error: error instanceof Error ? error.message : String(error),
-              });
-            },
-          );
-          timingsMs.summarize_structured = elapsedMs(summarizeStartMs);
-
-          const summaryModelUsed = summarizer?.ok && summarizer.model_used ? summarizer.model_used : 'none';
-          body.summary = buildSummaryTemplate(
-            body.title as string,
-            meetingDate,
-            String(body.participants ?? ''),
-            {
-              context:    summarizer?.ok ? (summarizer.context    ?? '') : '',
-              key_points: summarizer?.ok ? (summarizer.key_points ?? []) : [],
-            },
-            summaryModelUsed,
-          );
-
-          if (structured?.ok) {
-            body.structured = {
-              key_points: structured.key_points ?? [],
-              actions:    structured.actions ?? [],
-              decisions:  structured.decisions ?? [],
-            };
+            body.transcript_error =
+              'Transcription vide : aucun texte exploitable pour le résumé (vérifiez la langue / le modèle Whisper).';
           }
         } else if (transcribe && !transcribe.ok) {
           body.transcript_error = transcribe.error;

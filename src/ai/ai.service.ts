@@ -167,7 +167,11 @@ export class AiService {
         return { ok: false, error: text || res.statusText };
       }
       const json = (await res.json()) as VadResponse;
-      console.log('[AI] Python VAD OK – segments:', json.vad_segments?.length ?? 0);
+      if (json.ok) {
+        console.log('[AI] Python VAD OK – segments:', json.vad_segments?.length ?? 0);
+      } else {
+        console.log('[AI] Python VAD échec (ok=false) –', json.error ?? 'pas de message');
+      }
       return json;
     } catch (e) {
       const err = e instanceof Error ? e.message : String(e);
