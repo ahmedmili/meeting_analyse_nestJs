@@ -1,21 +1,28 @@
 import {
-  Controller,
-  Post,
-  Get,
-  Param,
-  Res,
-  UseInterceptors,
-  UploadedFile,
-  BadRequestException,
-  NotFoundException,
-  InternalServerErrorException,
   Body,
+  BadRequestException,
+  Controller,
+  ForbiddenException,
+  Get,
+  InternalServerErrorException,
   Logger,
-  StreamableFile,
   MessageEvent,
+  NotFoundException,
+  Param,
+  Post,
+  Req,
+  Res,
   Sse,
+  StreamableFile,
+  UnauthorizedException,
+  UploadedFile,
+  UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
+import type { Request } from 'express';
+import { Public } from '../auth/public.decorator';
+import { ClerkAuthGuard } from '../auth/clerk-auth.guard';
 import { createReadStream, existsSync, mkdirSync, writeFileSync } from 'fs';
 import { basename, join } from 'path';
 import { memoryStorage } from 'multer';
@@ -412,6 +419,7 @@ async function retryAsync<T>(
   throw lastError;
 }
 
+@UseGuards(ClerkAuthGuard)
 @Controller(['meeting', 'meetings'])
 export class MeetingController {
   private readonly logger = new Logger(MeetingController.name);
@@ -441,7 +449,44 @@ export class MeetingController {
     else this.logger.log(line);
   }
 
+  /** When Clerk is enforced, only the owner (or legacy rows without user) may access. */
+  private assertMeetingVisibleToRequester(
+    req: Request,
+    ownerUserId: string | null | undefined,
+  ): void {
+    const secret = process.env.CLERK_SECRET_KEY?.trim();
+    if (!secret) {
+      return;
+    }
+    const uid = req.authUserId;
+    if (!uid) {
+      return;
+    }
+    if (ownerUserId != null && ownerUserId !== '' && ownerUserId !== uid) {
+      throw new ForbiddenException('Accès refusé à cette réunion');
+    }
+  }
+
+  private resolveCreateUserId(req: Request, bodyUserId: string | undefined): string {
+    const secret = process.env.CLERK_SECRET_KEY?.trim();
+    if (secret) {
+      const id = req.authUserId;
+      if (!id) {
+        throw new UnauthorizedException();
+      }
+      const b = (bodyUserId ?? '').trim();
+      if (b && b !== id) {
+        throw new BadRequestException(
+          "user_id ne correspond pas à l'utilisateur authentifié",
+        );
+      }
+      return id;
+    }
+    return (bodyUserId ?? '').trim() || 'default-user';
+  }
+
   /** GET /meeting/progress/:id — flux SSE de progression d'un traitement meeting */
+  @Public()
   @Sse('progress/:id')
   progressStream(@Param('id') id: string): Observable<MessageEvent> {
     return this.meetingProgress.stream(id).pipe(
@@ -452,12 +497,14 @@ export class MeetingController {
   /** GET /meeting/:id/pdf — génère et retourne le PDF d'une réunion sauvegardée */
   @Get(':id/pdf')
   async getMeetingPdf(
+    @Req() req: Request,
     @Param('id') id: string,
     @Res({ passthrough: true }) res: Response,
   ): Promise<StreamableFile> {
     try {
       const meeting = await this.prisma.meeting.findUnique({ where: { id } });
       if (!meeting) throw new NotFoundException(`Réunion introuvable : ${id}`);
+      this.assertMeetingVisibleToRequester(req, meeting.userId);
 
       const buffer = await this.pdfService.generateMeetingPdf(meeting as Record<string, unknown>);
       const safeName = (meeting.title ?? id).replace(/[^a-zA-Z0-9_\- ]/g, '').trim().replace(/ /g, '_') || id;
@@ -478,11 +525,13 @@ export class MeetingController {
   }
 
   private async streamMeetingTxt(
+    req: Request,
     id: string,
     res: Response,
   ): Promise<StreamableFile> {
     const meeting = await this.prisma.meeting.findUnique({ where: { id } });
     if (!meeting) throw new NotFoundException(`Réunion introuvable : ${id}`);
+    this.assertMeetingVisibleToRequester(req, meeting.userId);
     const { txt } = buildMeetingExportText(meeting as Record<string, unknown>);
     const safeName = (meeting.title ?? id).replace(/[^a-zA-Z0-9_\- ]/g, '').trim().replace(/ /g, '_') || id;
     res.set({
@@ -495,34 +544,39 @@ export class MeetingController {
   /** GET /meeting/:id/txt — export texte brut d'une réunion sauvegardée */
   @Get(':id/txt')
   async getMeetingTxt(
+    @Req() req: Request,
     @Param('id') id: string,
     @Res({ passthrough: true }) res: Response,
   ): Promise<StreamableFile> {
-    return this.streamMeetingTxt(id, res);
+    return this.streamMeetingTxt(req, id, res);
   }
 
   @Get(':id/text')
   async getMeetingText(
+    @Req() req: Request,
     @Param('id') id: string,
     @Res({ passthrough: true }) res: Response,
   ): Promise<StreamableFile> {
-    return this.streamMeetingTxt(id, res);
+    return this.streamMeetingTxt(req, id, res);
   }
 
   @Get(':id/export/txt')
   async getMeetingExportTxt(
+    @Req() req: Request,
     @Param('id') id: string,
     @Res({ passthrough: true }) res: Response,
   ): Promise<StreamableFile> {
-    return this.streamMeetingTxt(id, res);
+    return this.streamMeetingTxt(req, id, res);
   }
 
   private async streamMeetingMd(
+    req: Request,
     id: string,
     res: Response,
   ): Promise<StreamableFile> {
     const meeting = await this.prisma.meeting.findUnique({ where: { id } });
     if (!meeting) throw new NotFoundException(`Réunion introuvable : ${id}`);
+    this.assertMeetingVisibleToRequester(req, meeting.userId);
     const { md } = buildMeetingExportText(meeting as Record<string, unknown>);
     const safeName = (meeting.title ?? id).replace(/[^a-zA-Z0-9_\- ]/g, '').trim().replace(/ /g, '_') || id;
     res.set({
@@ -535,39 +589,44 @@ export class MeetingController {
   /** GET /meeting/:id/md — export Markdown d'une réunion sauvegardée */
   @Get(':id/md')
   async getMeetingMd(
+    @Req() req: Request,
     @Param('id') id: string,
     @Res({ passthrough: true }) res: Response,
   ): Promise<StreamableFile> {
-    return this.streamMeetingMd(id, res);
+    return this.streamMeetingMd(req, id, res);
   }
 
   @Get(':id/markdown')
   async getMeetingMarkdown(
+    @Req() req: Request,
     @Param('id') id: string,
     @Res({ passthrough: true }) res: Response,
   ): Promise<StreamableFile> {
-    return this.streamMeetingMd(id, res);
+    return this.streamMeetingMd(req, id, res);
   }
 
   @Get(':id/export/md')
   async getMeetingExportMd(
+    @Req() req: Request,
     @Param('id') id: string,
     @Res({ passthrough: true }) res: Response,
   ): Promise<StreamableFile> {
-    return this.streamMeetingMd(id, res);
+    return this.streamMeetingMd(req, id, res);
   }
 
   /** GET /meeting/:id/audio — fichier audio d’origine (dossier storage). */
   @Get(':id/audio')
   async getMeetingAudio(
+    @Req() req: Request,
     @Param('id') id: string,
     @Res({ passthrough: true }) res: Response,
   ): Promise<StreamableFile> {
     const meeting = await this.prisma.meeting.findUnique({
       where: { id },
-      select: { file: true, title: true },
+      select: { file: true, title: true, userId: true },
     });
     if (!meeting) throw new NotFoundException(`Réunion introuvable : ${id}`);
+    this.assertMeetingVisibleToRequester(req, meeting.userId);
     const raw = (meeting.file ?? '').trim();
     if (!raw) throw new NotFoundException('Aucun fichier audio pour cette réunion');
 
@@ -599,6 +658,7 @@ export class MeetingController {
     }),
   )
   async createMeeting(
+    @Req() req: Request,
     @UploadedFile() file: Express.Multer.File | undefined,
     @Body('title') title: string,
     @Body('meeting_date') meetingDate: string,
@@ -613,6 +673,7 @@ export class MeetingController {
     if (!file || !file.buffer) {
       throw new BadRequestException('Champ "audio" requis');
     }
+    const effectiveUserId = this.resolveCreateUserId(req, userId);
     const requestStartMs = Date.now();
     const timingsMs: Record<string, number> = {};
 
@@ -639,7 +700,7 @@ export class MeetingController {
       file: filename,
       participants: '',
       meeting_date: meetingDate,
-      user_id: userId,
+      user_id: effectiveUserId,
       category_id: categoryId,
       summary_model: summaryModel,
       lang: lang ?? 'fr',
@@ -935,7 +996,7 @@ export class MeetingController {
           participants:                String(body.participants ?? ''),
           lang:                        (lang ?? 'fr'),
           meetingDate:                 meetingDate,
-          userId:                      userId,
+          userId:                      effectiveUserId,
           categoryId:                  categoryId,
           summaryModel:                summaryModel,
           transcript:                  (body.transcript as string | undefined),
