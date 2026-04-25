@@ -25,6 +25,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { mergeDiarizedTranscript } from './diarize-transcript-merge.util';
 import { buildMeetingChatContextBlock, buildSummaryTemplate, maxVadEndSeconds } from './meeting-pipeline-helpers.util';
 import { MeetingIngestService } from './meeting-ingest.service';
+import { enrichSpeakersAfterDiarization } from './meeting-speaker-enrichment.util';
 import { assertMeetingVisibleToRequester, MEETING_STORAGE_DIR } from '../shared';
 
 @UseGuards(ClerkAuthGuard)
@@ -96,6 +97,12 @@ export class MeetingController {
       body['diarization_segments'] = diarize.diarization_segments;
     }
 
+    const enriched = await enrichSpeakersAfterDiarization(this.prisma, diarize);
+    const { nameMap } = enriched;
+    const participantsFromEnrichment = (enriched.participants ?? '').trim();
+    const participantsForSummary =
+      participantsFromEnrichment || (meeting.participants ?? '') || '';
+
     const useChunking = maxVadEndSeconds(vad.vad_segments) > 30 * 60;
     const transcribe = await this.aiService.runTranscribeWithBuffer(
       wavBuffer,
@@ -127,7 +134,7 @@ export class MeetingController {
       ).map((seg) => ({
         ...seg,
         speaker_id: seg.speaker,
-        speaker: seg.speaker,
+        speaker: nameMap[seg.speaker] ?? seg.speaker,
       }));
     }
 
@@ -136,7 +143,7 @@ export class MeetingController {
     body['summary'] = buildSummaryTemplate(
       meeting.title ?? 'Réunion',
       meeting.meetingDate ?? '',
-      meeting.participants ?? '',
+      participantsForSummary,
       {
         context: summarize?.context ?? transcriptText.slice(0, 2000),
         key_points: summarize?.key_points ?? [],
@@ -155,6 +162,7 @@ export class MeetingController {
     const updated = await this.prisma.meeting.update({
       where: { id },
       data: {
+        participants: participantsForSummary,
         transcript: body['transcript'] as string,
         detectedLanguage: body['detected_language'] as string | undefined,
         transcriptProcessingSeconds: body['transcript_processing_seconds'] as number | undefined,

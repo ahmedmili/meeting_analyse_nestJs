@@ -5,7 +5,7 @@
 | Dossier | Rôle |
 |--------|------|
 | **`meeting.module.ts`** (racine) | Enregistre `AiModule`, `PdfModule`, contrôleurs, providers. |
-| **`pipeline/`** | `MeetingController` (GET/POST HTTP) + `MeetingIngestService` (ingestion audio → IA → Prisma) + utilitaires (`diarize-transcript-merge.util.ts`, `meeting-pipeline-helpers.util.ts`). |
+| **`pipeline/`** | `MeetingController` (GET/POST HTTP) + `MeetingIngestService` (ingestion audio → IA → Prisma) + `meeting-speaker-enrichment.util.ts` (enrichissement locuteurs, partagé avec reprocess) + utilitaires (`diarize-transcript-merge.util.ts`, `meeting-pipeline-helpers.util.ts`). |
 | **`export/`** | Téléchargements PDF, TXT, MD, audio — `MeetingExportController`. |
 | **`progress/`** | SSE + jeton de progression — `MeetingProgressController`, `MeetingProgressService`, `MeetingProgressTokenService` (+ spec). |
 | **`list/`** | Liste paginée — `MeetingsController` (+ spec). |

@@ -1,22 +1,18 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { writeFileSync } from 'fs';
 import { join } from 'path';
-import { AiService, SpeakerInfo, SpeakerVoiceEmbeddingPipeline } from '../../ai/ai.service';
+import { AiService } from '../../ai/ai.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { MeetingProgressService } from '../progress/meeting-progress.service';
 import { mergeDiarizedTranscript } from './diarize-transcript-merge.util';
 import {
-  buildParticipantsFromDiarization,
   buildSummaryTemplate,
-  confidenceToPercent,
   elapsedMs,
-  firstVoicePipeline,
   maxVadEndSeconds,
-  namedProfileMatchLayer,
   retryAsync,
-  voiceTierFromPipeline,
 } from './meeting-pipeline-helpers.util';
-import { convertAnyAudioToWav, enrichSpeakerInfoFromPrisma, ensureMeetingStorageDir, MEETING_STORAGE_DIR } from '../shared';
+import { enrichSpeakersAfterDiarization } from './meeting-speaker-enrichment.util';
+import { convertAnyAudioToWav, ensureMeetingStorageDir, MEETING_STORAGE_DIR } from '../shared';
 
 export type MeetingIngestUploadParams = {
   file: Express.Multer.File;
@@ -151,74 +147,28 @@ export class MeetingIngestService {
           body.diarization_segments = diarize.diarization_segments;
         }
 
-        let speakerInfo: Record<string, SpeakerInfo> = diarize?.ok
-          ? { ...(diarize.speaker_info as Record<string, SpeakerInfo> | undefined) }
-          : {};
-        if (diarize?.ok && Object.keys(speakerInfo).length > 0) {
+        if (
+          diarize?.ok &&
+          Object.keys((diarize.speaker_info as Record<string, unknown> | undefined) ?? {}).length > 0
+        ) {
           this.meetingProgress.emit(meetingId, {
             step: 'match_names',
             message:
               'Nous comparons ces voix avec les personnes que vous avez déjà identifiées lors d’enregistrements précédents…',
           });
-          speakerInfo = await enrichSpeakerInfoFromPrisma(this.prisma, speakerInfo);
         }
-        if (diarize?.ok && Object.keys(speakerInfo).length > 0) {
-          const vp = firstVoicePipeline(speakerInfo);
-          body.speaker_matching = {
-            voice_embedding_pipeline: vp,
-            voice_tier: voiceTierFromPipeline(vp),
-          };
+        const enriched = await enrichSpeakersAfterDiarization(this.prisma, diarize);
+        if (enriched.speaker_matching) {
+          body.speaker_matching = enriched.speaker_matching;
         }
-        const nameMap: Record<string, string> = {};
-        const unknownSpeakers: {
-          speaker_id: string;
-          embedding: number[];
-          voice_embedding_pipeline: SpeakerVoiceEmbeddingPipeline | null;
-          voice_tier: ReturnType<typeof voiceTierFromPipeline>;
-          profile_match_source: null;
-        }[] = [];
-        const pendingSpeakerMatches: {
-          speaker_id: string;
-          suggested_name: string;
-          profile_id: string | null;
-          match_percent: number | null;
-          embedding: number[];
-          profile_match_source: 'python' | 'nest';
-          voice_embedding_pipeline: SpeakerVoiceEmbeddingPipeline | null;
-          voice_tier: ReturnType<typeof voiceTierFromPipeline>;
-        }[] = [];
-        for (const [spkId, info] of Object.entries(speakerInfo)) {
-          const vPipe = info.voice_embedding_pipeline ?? null;
-          const vTier = voiceTierFromPipeline(vPipe);
-          if (info.name) {
-            nameMap[spkId] = info.name;
-            pendingSpeakerMatches.push({
-              speaker_id: spkId,
-              suggested_name: info.name,
-              profile_id: info.profile_id ?? null,
-              match_percent: confidenceToPercent(info.confidence),
-              embedding: Array.isArray(info.embedding) ? info.embedding : [],
-              profile_match_source: namedProfileMatchLayer(info),
-              voice_embedding_pipeline: vPipe,
-              voice_tier: vTier,
-            });
-          } else {
-            unknownSpeakers.push({
-              speaker_id: spkId,
-              embedding: info.embedding ?? [],
-              voice_embedding_pipeline: vPipe,
-              voice_tier: vTier,
-              profile_match_source: null,
-            });
-          }
+        if (enriched.unknown_speakers.length > 0) {
+          body.unknown_speakers = enriched.unknown_speakers;
         }
-        if (unknownSpeakers.length > 0) {
-          body.unknown_speakers = unknownSpeakers;
+        if (enriched.pending_speaker_matches.length > 0) {
+          body.pending_speaker_matches = enriched.pending_speaker_matches;
         }
-        if (pendingSpeakerMatches.length > 0) {
-          body.pending_speaker_matches = pendingSpeakerMatches;
-        }
-        body.participants = buildParticipantsFromDiarization(nameMap, unknownSpeakers);
+        body.participants = enriched.participants;
+        const { nameMap } = enriched;
 
         this.meetingProgress.emit(meetingId, {
           step: 'transcribe',

@@ -1,4 +1,4 @@
-import { ForbiddenException } from '@nestjs/common';
+import { ForbiddenException, UnauthorizedException } from '@nestjs/common';
 import type { Request } from 'express';
 
 /** When Clerk is enforced, only the owner (or legacy rows without user) may access. */
@@ -12,7 +12,7 @@ export function assertMeetingVisibleToRequester(
   }
   const uid = req.authUserId;
   if (!uid) {
-    return;
+    throw new UnauthorizedException();
   }
   if (ownerUserId != null && ownerUserId !== '' && ownerUserId !== uid) {
     throw new ForbiddenException('Accès refusé à cette réunion');
