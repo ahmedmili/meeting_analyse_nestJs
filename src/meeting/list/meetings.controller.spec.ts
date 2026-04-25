@@ -2,8 +2,8 @@ import { Test } from '@nestjs/testing';
 import { Reflector } from '@nestjs/core';
 import { UnauthorizedException } from '@nestjs/common';
 import { MeetingsController } from './meetings.controller';
-import { PrismaService } from '../prisma/prisma.service';
-import { ClerkAuthGuard } from '../auth/clerk-auth.guard';
+import { PrismaService } from '../../prisma/prisma.service';
+import { ClerkAuthGuard } from '../../auth/clerk-auth.guard';
 
 describe('MeetingsController', () => {
   let controller: MeetingsController;

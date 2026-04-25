@@ -8,12 +8,20 @@ import {
   Body,
   BadRequestException,
   NotFoundException,
+  UploadedFile,
+  UseInterceptors,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { memoryStorage } from 'multer';
 import { PrismaService } from '../prisma/prisma.service';
+import { AiService } from '../ai/ai.service';
 
 @Controller('speakers')
 export class SpeakersController {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly aiService: AiService,
+  ) {}
 
   /** GET /speakers — liste tous les profils vocaux */
   @Get()
@@ -62,6 +70,54 @@ export class SpeakersController {
       },
     });
     return { ok: true, profile_id: profile.id, name: profile.name };
+  }
+
+  /** POST /speakers/enroll/preview — évalue un audio de référence sans enregistrer. */
+  @Post('enroll/preview')
+  @UseInterceptors(
+    FileInterceptor('audio', {
+      storage: memoryStorage(),
+      limits: { fileSize: 100 * 1024 * 1024 },
+    }),
+  )
+  async previewEnrollSpeaker(@UploadedFile() file: Express.Multer.File | undefined) {
+    if (!file?.buffer) throw new BadRequestException('Champ "audio" requis');
+    const filename = file.originalname || 'audio.wav';
+    const out = await this.aiService.previewEnrollSpeaker(file.buffer, filename);
+    if (!out) {
+      throw new BadRequestException(
+        "Prévisualisation indisponible (AI_SERVICE_URL non défini, format non supporté, ou service Python indisponible)",
+      );
+    }
+    return out;
+  }
+
+  /** POST /speakers/enroll — crée un profil depuis un audio de référence. */
+  @Post('enroll')
+  @UseInterceptors(
+    FileInterceptor('audio', {
+      storage: memoryStorage(),
+      limits: { fileSize: 100 * 1024 * 1024 },
+    }),
+  )
+  async enrollSpeaker(
+    @UploadedFile() file: Express.Multer.File | undefined,
+    @Body('name') name: string,
+  ) {
+    const n = (name ?? '').trim();
+    if (!n) throw new BadRequestException('name est requis');
+    if (!file?.buffer) throw new BadRequestException('Champ "audio" requis');
+    const filename = file.originalname || 'audio.wav';
+    const out = await this.aiService.enrollSpeaker(n, file.buffer, filename);
+    if (!out) {
+      throw new BadRequestException(
+        "Enrollment indisponible (AI_SERVICE_URL non défini, format non supporté, ou service Python indisponible)",
+      );
+    }
+    if (!out.ok) {
+      throw new BadRequestException(out.error || "Échec de l'enrollment");
+    }
+    return out;
   }
 
   /** PUT /speakers/:id — renomme un profil vocal */

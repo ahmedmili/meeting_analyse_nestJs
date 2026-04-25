@@ -98,11 +98,45 @@ export interface RegisterSpeakerResponse {
   error?: string;
 }
 
+export interface EnrollSpeakerResponse {
+  ok: boolean;
+  profile_id?: string;
+  name?: string;
+  source_speaker?: string;
+  dominant_duration_s?: number;
+  dominant_ratio?: number;
+  speech_total_s?: number;
+  speakers_detected?: number;
+  segments_detected?: number;
+  error?: string;
+}
+
+export interface EnrollSpeakerPreviewResponse {
+  ok: boolean;
+  can_enroll?: boolean;
+  errors?: string[];
+  source_speaker?: string | null;
+  dominant_duration_s?: number;
+  dominant_ratio?: number;
+  speech_total_s?: number;
+  embedding_norm?: number;
+  speakers_detected?: number;
+  segments_detected?: number;
+  error?: string;
+}
+
 export interface StructuredResponse {
   ok: boolean;
   key_points?: string[];
   actions?: string[];
   decisions?: string[];
+  error?: string;
+}
+
+export interface MeetingChatResponse {
+  ok: boolean;
+  reply?: string;
+  model_used?: string;
   error?: string;
 }
 
@@ -329,6 +363,41 @@ export class AiService {
     }
   }
 
+  /**
+   * Q/R sur une réunion : POST /meeting_chat (contexte + extrait transcript côté Nest).
+   */
+  async runMeetingChat(payload: {
+    message: string;
+    meeting_context: string;
+    transcript_excerpt: string;
+    lang: string;
+  }): Promise<MeetingChatResponse | null> {
+    if (!this.baseUrl) return null;
+    const url = `${this.baseUrl}/meeting_chat`;
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: payload.message.trim(),
+          meeting_context: payload.meeting_context,
+          transcript_excerpt: payload.transcript_excerpt,
+          lang: payload.lang || 'fr',
+        }),
+      });
+      if (!res.ok) {
+        const text = await res.text();
+        console.log('[AI] Python meeting_chat erreur HTTP', res.status, text);
+        return { ok: false, error: text || res.statusText };
+      }
+      return (await res.json()) as MeetingChatResponse;
+    } catch (e) {
+      const err = e instanceof Error ? e.message : String(e);
+      console.log('[AI] Python meeting_chat exception:', err);
+      return { ok: false, error: err };
+    }
+  }
+
   /** Liste tous les profils vocaux enregistrés. */
   async getSpeakers(): Promise<SpeakersListResponse | null> {
     if (!this.baseUrl) return null;
@@ -371,6 +440,52 @@ export class AiService {
       return (await res.json()) as { ok: boolean };
     } catch (e) {
       console.log('[AI] deleteSpeaker exception:', e instanceof Error ? e.message : String(e));
+      return null;
+    }
+  }
+
+  /** Prévisualise un enrollment locuteur (sans sauvegarde) depuis un audio de référence. */
+  async previewEnrollSpeaker(
+    buffer: Buffer,
+    filename: string,
+  ): Promise<EnrollSpeakerPreviewResponse | null> {
+    if (!this.baseUrl) return null;
+    if (!AiService.isAudioSupportedForAi(filename)) return null;
+    try {
+      const form = new FormData();
+      const mime = this._mimeFromExt(path.extname(filename));
+      form.append('audio', new Blob([new Uint8Array(buffer)], { type: mime }), filename);
+      const res = await fetch(`${this.baseUrl}/api/speakers/enroll/preview`, {
+        method: 'POST',
+        body: form,
+      });
+      return (await res.json()) as EnrollSpeakerPreviewResponse;
+    } catch (e) {
+      console.log('[AI] previewEnrollSpeaker exception:', e instanceof Error ? e.message : String(e));
+      return null;
+    }
+  }
+
+  /** Enrole un locuteur depuis un audio de référence. */
+  async enrollSpeaker(
+    name: string,
+    buffer: Buffer,
+    filename: string,
+  ): Promise<EnrollSpeakerResponse | null> {
+    if (!this.baseUrl) return null;
+    if (!AiService.isAudioSupportedForAi(filename)) return null;
+    try {
+      const form = new FormData();
+      const mime = this._mimeFromExt(path.extname(filename));
+      form.append('name', name);
+      form.append('audio', new Blob([new Uint8Array(buffer)], { type: mime }), filename);
+      const res = await fetch(`${this.baseUrl}/api/speakers/enroll`, {
+        method: 'POST',
+        body: form,
+      });
+      return (await res.json()) as EnrollSpeakerResponse;
+    } catch (e) {
+      console.log('[AI] enrollSpeaker exception:', e instanceof Error ? e.message : String(e));
       return null;
     }
   }

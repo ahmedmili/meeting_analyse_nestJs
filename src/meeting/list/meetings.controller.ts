@@ -8,8 +8,8 @@ import {
 } from '@nestjs/common';
 import type { Request } from 'express';
 import { Prisma } from '@prisma/client';
-import { ClerkAuthGuard } from '../auth/clerk-auth.guard';
-import { PrismaService } from '../prisma/prisma.service';
+import { ClerkAuthGuard } from '../../auth/clerk-auth.guard';
+import { PrismaService } from '../../prisma/prisma.service';
 
 @UseGuards(ClerkAuthGuard)
 @Controller('meetings')

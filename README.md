@@ -11,6 +11,9 @@ Vue d’ensemble du pipeline IA : [../docs/ARCHITECTURE.md](../docs/ARCHITECTURE
 | GET | `/meeting/progress/:id` | Flux SSE de progression du traitement d'une réunion |
 | GET | `/meeting/:id/txt` | Export TXT de la réunion sauvegardée |
 | GET | `/meeting/:id/md` | Export Markdown de la réunion sauvegardée |
+| GET | `/meeting/:id` | Détail d’une réunion (transcript, résumé, structuré, etc.) — utilisé par la page Historique |
+| POST | `/meeting/:id/reprocess` | Relance le pipeline IA depuis l’audio WAV stocké |
+| POST | `/meeting/:id/chat` | JSON `{ message }` — assistant Q/R sur le contenu de la réunion (appelle Python `POST /meeting_chat` ; Ollama optionnel côté Python) |
 | GET | `/meetings?page=1&limit=10` | Liste paginée des réunions sauvegardées (tri: plus récent d'abord) |
 | GET | `/params/categories` | Liste des catégories |
 | GET | `/params/models` | Liste des modèles de résumé |

@@ -1,5 +1,5 @@
-import type { SpeakerInfo } from '../ai/ai.service';
-import { PrismaService } from '../prisma/prisma.service';
+import type { SpeakerInfo } from '../../../ai/ai.service';
+import { PrismaService } from '../../../prisma/prisma.service';
 
 /** Même logique que Python `SPEAKER_MATCH_THRESHOLD` (cosinus, strictement > seuil). */
 export function speakerMatchThreshold(): number {
