@@ -120,6 +120,59 @@ export class SpeakersController {
     return out;
   }
 
+  /** POST /speakers/enroll/from-meeting — réutilise un embedding déjà stocké sur la réunion. */
+  @Post('enroll/from-meeting')
+  async enrollFromMeeting(
+    @Body() body: { meetingId: string; speakerId: string; name: string; profile_id?: string },
+  ) {
+    const meetingId = (body?.meetingId ?? '').trim();
+    const speakerId = (body?.speakerId ?? '').trim();
+    const name = (body?.name ?? '').trim();
+    const profileId = (body?.profile_id ?? '').trim() || undefined;
+    if (!meetingId) throw new BadRequestException('meetingId est requis');
+    if (!speakerId) throw new BadRequestException('speakerId est requis (ex: SPEAKER_0)');
+    if (!name) throw new BadRequestException('name est requis');
+
+    const meeting = await this.prisma.meeting.findUnique({
+      where: { id: meetingId },
+      select: { speakerInfo: true, diarizationSegments: true },
+    });
+    if (!meeting) throw new NotFoundException('Réunion introuvable');
+
+    const speakerInfo = (meeting.speakerInfo as Record<string, any> | null) ?? null;
+    if (!speakerInfo || typeof speakerInfo !== 'object') {
+      throw new BadRequestException(
+        "Aucun speaker_info enregistré pour cette réunion. Relancez l'analyse IA ou utilisez /speakers/enroll (audio).",
+      );
+    }
+    const entry = speakerInfo[speakerId];
+    const embedding = Array.isArray(entry?.embedding) ? entry.embedding : [];
+    if (!embedding.length) {
+      throw new BadRequestException(
+        `Embedding introuvable pour ${speakerId}. Speakers disponibles: ${Object.keys(speakerInfo).join(', ') || 'aucun'}.`,
+      );
+    }
+
+    const out = await this.aiService.registerSpeaker(name, embedding, profileId);
+    if (!out) {
+      throw new BadRequestException(
+        "Enrollment indisponible (AI_SERVICE_URL non défini, ou service Python indisponible)",
+      );
+    }
+    if (!out.ok) {
+      throw new BadRequestException(out.error || "Échec de l'enrollment depuis la réunion");
+    }
+    return {
+      ok: true,
+      profile_id: out.profile_id,
+      name: out.name ?? name,
+      source: 'meeting_speaker_info',
+      meeting_id: meetingId,
+      speaker_id: speakerId,
+      embedding_dim: embedding.length,
+    };
+  }
+
   /** PUT /speakers/:id — renomme un profil vocal */
   @Put(':id')
   async updateSpeaker(@Param('id') id: string, @Body() body: { name: string }) {

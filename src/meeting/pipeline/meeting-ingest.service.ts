@@ -146,6 +146,9 @@ export class MeetingIngestService {
         if (diarize?.ok && diarize.diarization_segments) {
           body.diarization_segments = diarize.diarization_segments;
         }
+        if (diarize?.ok && diarize.speaker_info) {
+          body.speaker_info = diarize.speaker_info;
+        }
 
         if (
           diarize?.ok &&
@@ -329,41 +332,48 @@ export class MeetingIngestService {
     });
     try {
       const dbStartMs = Date.now();
+      const createData: any = {
+        id:                          meetingId,
+        title:                       (body.title as string) ?? '',
+        file:                        filename,
+        participants:                String(body.participants ?? ''),
+        lang:                        (lang ?? 'fr'),
+        meetingDate:                 meetingDate,
+        userId:                      effectiveUserId,
+        categoryId:                  categoryId,
+        summaryModel:                effectiveSummaryModel,
+        transcript:                  (body.transcript as string | undefined),
+        detectedLanguage:            (body.detected_language as string | undefined),
+        transcriptProcessingSeconds: (body.transcript_processing_seconds as number | undefined),
+        diarizedTranscript:          (body.diarized_transcript as object | undefined),
+        diarizationSegments:         (body.diarization_segments as object | undefined),
+        summary:                     (body.summary as object | undefined),
+        structured:                  (body.structured as object | undefined),
+        vadSegments:                 (body.vad_segments as object | undefined),
+        aiCalled:                    (body.ai_called as boolean | undefined),
+        aiStatus:                    (body.ai_status as string | undefined),
+      };
+      const updateData: any = {
+        transcript:                  (body.transcript as string | undefined),
+        detectedLanguage:            (body.detected_language as string | undefined),
+        transcriptProcessingSeconds: (body.transcript_processing_seconds as number | undefined),
+        diarizedTranscript:          (body.diarized_transcript as object | undefined),
+        diarizationSegments:         (body.diarization_segments as object | undefined),
+        summary:                     (body.summary as object | undefined),
+        structured:                  (body.structured as object | undefined),
+        vadSegments:                 (body.vad_segments as object | undefined),
+        aiCalled:                    (body.ai_called as boolean | undefined),
+        aiStatus:                    (body.ai_status as string | undefined),
+      };
+      if (body.speaker_info !== undefined) {
+        createData.speakerInfo = body.speaker_info as object;
+        updateData.speakerInfo = body.speaker_info as object;
+      }
+
       await this.prisma.meeting.upsert({
         where: { id: meetingId },
-        create: {
-          id:                          meetingId,
-          title:                       (body.title as string) ?? '',
-          file:                        filename,
-          participants:                String(body.participants ?? ''),
-          lang:                        (lang ?? 'fr'),
-          meetingDate:                 meetingDate,
-          userId:                      effectiveUserId,
-          categoryId:                  categoryId,
-          summaryModel:                effectiveSummaryModel,
-          transcript:                  (body.transcript as string | undefined),
-          detectedLanguage:            (body.detected_language as string | undefined),
-          transcriptProcessingSeconds: (body.transcript_processing_seconds as number | undefined),
-          diarizedTranscript:          (body.diarized_transcript as object | undefined),
-          diarizationSegments:         (body.diarization_segments as object | undefined),
-          summary:                     (body.summary as object | undefined),
-          structured:                  (body.structured as object | undefined),
-          vadSegments:                 (body.vad_segments as object | undefined),
-          aiCalled:                    (body.ai_called as boolean | undefined),
-          aiStatus:                    (body.ai_status as string | undefined),
-        },
-        update: {
-          transcript:                  (body.transcript as string | undefined),
-          detectedLanguage:            (body.detected_language as string | undefined),
-          transcriptProcessingSeconds: (body.transcript_processing_seconds as number | undefined),
-          diarizedTranscript:          (body.diarized_transcript as object | undefined),
-          diarizationSegments:         (body.diarization_segments as object | undefined),
-          summary:                     (body.summary as object | undefined),
-          structured:                  (body.structured as object | undefined),
-          vadSegments:                 (body.vad_segments as object | undefined),
-          aiCalled:                    (body.ai_called as boolean | undefined),
-          aiStatus:                    (body.ai_status as string | undefined),
-        },
+        create: createData,
+        update: updateData,
       });
       timingsMs.db = elapsedMs(dbStartMs);
       timingsMs.total = elapsedMs(requestStartMs);

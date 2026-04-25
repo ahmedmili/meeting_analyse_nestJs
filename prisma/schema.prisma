@@ -26,6 +26,7 @@ model Meeting {
   transcriptProcessingSeconds Float?   @map("transcript_processing_seconds")
   diarizedTranscript          Json?    @map("diarized_transcript")
   diarizationSegments         Json?    @map("diarization_segments")
+  speakerInfo                Json?    @map("speaker_info")
   summary                     Json?
   structured                  Json?
   vadSegments                 Json?    @map("vad_segments")

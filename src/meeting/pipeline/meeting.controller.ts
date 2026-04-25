@@ -27,6 +27,7 @@ import { buildMeetingChatContextBlock, buildSummaryTemplate, maxVadEndSeconds } 
 import { MeetingIngestService } from './meeting-ingest.service';
 import { enrichSpeakersAfterDiarization } from './meeting-speaker-enrichment.util';
 import { assertMeetingVisibleToRequester, MEETING_STORAGE_DIR } from '../shared';
+import { MeetingProgressService } from '../progress/meeting-progress.service';
 
 @UseGuards(ClerkAuthGuard)
 @Controller(['meeting', 'meetings'])
@@ -35,6 +36,7 @@ export class MeetingController {
     private readonly aiService: AiService,
     private readonly prisma: PrismaService,
     private readonly meetingIngest: MeetingIngestService,
+    private readonly meetingProgress: MeetingProgressService,
   ) {}
 
   private resolveCreateUserId(req: Request, bodyUserId: string | undefined): string {
@@ -86,82 +88,113 @@ export class MeetingController {
       ai_status: 'processing',
     };
 
-    const vad = await this.aiService.runVadWithBuffer(wavBuffer, filename);
-    if (!vad?.ok || !vad.vad_segments?.length) {
-      throw new BadRequestException(vad?.error || 'VAD échoué');
-    }
-    body['vad_segments'] = vad.vad_segments;
+    try {
+      this.meetingProgress.emit(id, {
+        step: 'load_audio',
+        message: 'Fichier existant chargé. Relance du pipeline IA…',
+      });
 
-    const diarize = await this.aiService.runDiarize(wavBuffer, filename);
-    if (diarize?.ok && diarize.diarization_segments) {
-      body['diarization_segments'] = diarize.diarization_segments;
-    }
+      this.meetingProgress.emit(id, {
+        step: 'vad',
+        message: "Nous vérifions d'abord où la voix est présente dans l'audio…",
+      });
+      const vad = await this.aiService.runVadWithBuffer(wavBuffer, filename);
+      if (!vad?.ok || !vad.vad_segments?.length) {
+        throw new BadRequestException(vad?.error || 'VAD échoué');
+      }
+      body['vad_segments'] = vad.vad_segments;
 
-    const enriched = await enrichSpeakersAfterDiarization(this.prisma, diarize);
-    const { nameMap } = enriched;
-    const participantsFromEnrichment = (enriched.participants ?? '').trim();
-    const participantsForSummary =
-      participantsFromEnrichment || (meeting.participants ?? '') || '';
+      this.meetingProgress.emit(id, {
+        step: 'diarize',
+        message: 'Nous analysons qui parle et à quel moment…',
+      });
+      const diarize = await this.aiService.runDiarize(wavBuffer, filename);
+      if (diarize?.ok && diarize.diarization_segments) {
+        body['diarization_segments'] = diarize.diarization_segments;
+      }
+      if (diarize?.ok && diarize.speaker_info) {
+        body['speaker_info'] = diarize.speaker_info;
+      }
 
-    const useChunking = maxVadEndSeconds(vad.vad_segments) > 30 * 60;
-    const transcribe = await this.aiService.runTranscribeWithBuffer(
-      wavBuffer,
-      filename,
-      effectiveLang,
-      useChunking ? vad.vad_segments : undefined,
-    );
-    if (!transcribe?.ok) {
-      throw new BadRequestException(transcribe?.error || 'Transcription échouée');
-    }
+      this.meetingProgress.emit(id, {
+        step: 'match_names',
+        message: 'Nous rapprochons les voix des profils déjà connus…',
+      });
+      const enriched = await enrichSpeakersAfterDiarization(this.prisma, diarize);
+      const { nameMap } = enriched;
+      const participantsFromEnrichment = (enriched.participants ?? '').trim();
+      const participantsForSummary =
+        participantsFromEnrichment || (meeting.participants ?? '') || '';
 
-    const transcriptText =
-      (transcribe.full_text ?? '').trim() ||
-      (transcribe.segments ?? [])
-        .map((s) => (s.text ?? '').trim())
-        .filter(Boolean)
-        .join(' ')
-        .trim();
-    if (!transcriptText) throw new BadRequestException('Transcript vide après reprocess');
+      this.meetingProgress.emit(id, {
+        step: 'transcribe',
+        message: "Nous retranscrivons l'audio avec les paramètres mis à jour…",
+      });
+      const useChunking = maxVadEndSeconds(vad.vad_segments) > 30 * 60;
+      const transcribe = await this.aiService.runTranscribeWithBuffer(
+        wavBuffer,
+        filename,
+        effectiveLang,
+        useChunking ? vad.vad_segments : undefined,
+      );
+      if (!transcribe?.ok) {
+        throw new BadRequestException(transcribe?.error || 'Transcription échouée');
+      }
 
-    body['transcript'] = transcriptText;
-    body['detected_language'] = transcribe.detected_language;
-    body['transcript_processing_seconds'] = transcribe.processing_time_seconds;
+      const transcriptText =
+        (transcribe.full_text ?? '').trim() ||
+        (transcribe.segments ?? [])
+          .map((s) => (s.text ?? '').trim())
+          .filter(Boolean)
+          .join(' ')
+          .trim();
+      if (!transcriptText) throw new BadRequestException('Transcript vide après reprocess');
 
-    if (diarize?.ok && diarize.diarization_segments && transcribe.segments) {
-      body['diarized_transcript'] = mergeDiarizedTranscript(
-        transcribe.segments,
-        diarize.diarization_segments,
-      ).map((seg) => ({
-        ...seg,
-        speaker_id: seg.speaker,
-        speaker: nameMap[seg.speaker] ?? seg.speaker,
-      }));
-    }
+      body['transcript'] = transcriptText;
+      body['detected_language'] = transcribe.detected_language;
+      body['transcript_processing_seconds'] = transcribe.processing_time_seconds;
 
-    const summarize = await this.aiService.runSummarize(transcriptText, effectiveLang);
-    const structured = await this.aiService.runStructured(transcriptText, effectiveLang);
-    body['summary'] = buildSummaryTemplate(
-      meeting.title ?? 'Réunion',
-      meeting.meetingDate ?? '',
-      participantsForSummary,
-      {
-        context: summarize?.context ?? transcriptText.slice(0, 2000),
-        key_points: summarize?.key_points ?? [],
-      },
-      summarize?.model_used ?? 'default',
-    );
-    body['structured'] = structured?.ok
-      ? {
-          key_points: structured.key_points ?? [],
-          actions: structured.actions ?? [],
-          decisions: structured.decisions ?? [],
-        }
-      : { key_points: [], actions: [], decisions: [] };
-    body['ai_status'] = 'reprocess_ok';
+      if (diarize?.ok && diarize.diarization_segments && transcribe.segments) {
+        body['diarized_transcript'] = mergeDiarizedTranscript(
+          transcribe.segments,
+          diarize.diarization_segments,
+        ).map((seg) => ({
+          ...seg,
+          speaker_id: seg.speaker,
+          speaker: nameMap[seg.speaker] ?? seg.speaker,
+        }));
+      }
 
-    const updated = await this.prisma.meeting.update({
-      where: { id },
-      data: {
+      this.meetingProgress.emit(id, {
+        step: 'summary',
+        message: 'Nous mettons à jour le résumé et les points clés…',
+      });
+      const summarize = await this.aiService.runSummarize(transcriptText, effectiveLang);
+      const structured = await this.aiService.runStructured(transcriptText, effectiveLang);
+      body['summary'] = buildSummaryTemplate(
+        meeting.title ?? 'Réunion',
+        meeting.meetingDate ?? '',
+        participantsForSummary,
+        {
+          context: summarize?.context ?? transcriptText.slice(0, 2000),
+          key_points: summarize?.key_points ?? [],
+        },
+        summarize?.model_used ?? 'default',
+      );
+      body['structured'] = structured?.ok
+        ? {
+            key_points: structured.key_points ?? [],
+            actions: structured.actions ?? [],
+            decisions: structured.decisions ?? [],
+          }
+        : { key_points: [], actions: [], decisions: [] };
+      body['ai_status'] = 'reprocess_ok';
+
+      this.meetingProgress.emit(id, {
+        step: 'save',
+        message: 'Nous sauvegardons les résultats dans la réunion existante…',
+      });
+      const updateData: any = {
         participants: participantsForSummary,
         transcript: body['transcript'] as string,
         detectedLanguage: body['detected_language'] as string | undefined,
@@ -173,10 +206,31 @@ export class MeetingController {
         vadSegments: body['vad_segments'] as object | undefined,
         aiCalled: true,
         aiStatus: 'reprocess_ok',
-      },
-    });
+      };
+      // New DB column, available after Prisma migration + generate.
+      if (body['speaker_info'] !== undefined) {
+        updateData.speakerInfo = body['speaker_info'] as object;
+      }
 
-    return updated;
+      const updated = await this.prisma.meeting.update({
+        where: { id },
+        data: updateData,
+      });
+
+      this.meetingProgress.emit(id, {
+        step: 'saved',
+        message: 'Traitement terminé. Les nouveaux résultats sont prêts.',
+        done: true,
+      });
+      return updated;
+    } catch (error) {
+      this.meetingProgress.emit(id, {
+        step: 'error',
+        message: 'Le retraitement a échoué. Vérifiez les logs et réessayez.',
+        done: true,
+      });
+      throw error;
+    }
   }
 
   /** POST /meeting/:id/chat — assistant Q/R sur le contenu IA de la réunion. */
