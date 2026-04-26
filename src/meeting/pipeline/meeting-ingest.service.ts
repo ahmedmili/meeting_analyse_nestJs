@@ -14,6 +14,14 @@ import {
 import { enrichSpeakersAfterDiarization } from './meeting-speaker-enrichment.util';
 import { convertAnyAudioToWav, ensureMeetingStorageDir, MEETING_STORAGE_DIR } from '../shared';
 
+function sanitizeAsrText(text: string): string {
+  return String(text ?? '')
+    .replace(/<\|.*?\|>/g, ' ')
+    .replace(/[^\p{L}\p{N}\p{P}\p{Zs}\n]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export type MeetingIngestUploadParams = {
   file: Express.Multer.File;
   effectiveUserId: string;
@@ -25,6 +33,7 @@ export type MeetingIngestUploadParams = {
   actualFormat: string;
   format: string;
   clientMeetingId: string;
+  expectedSpeakers?: number;
 };
 
 @Injectable()
@@ -60,7 +69,19 @@ export class MeetingIngestService {
    * Pipeline complet: conversion WAV, VAD, diarisation, transcription, résumé, upsert Prisma, réponse client.
    */
   async ingestFromUpload(p: MeetingIngestUploadParams): Promise<Record<string, unknown>> {
-    const { file, effectiveUserId, effectiveSummaryModel, title, meetingDate, categoryId, lang, actualFormat, format, clientMeetingId } = p;
+    const {
+      file,
+      effectiveUserId,
+      effectiveSummaryModel,
+      title,
+      meetingDate,
+      categoryId,
+      lang,
+      actualFormat,
+      format,
+      clientMeetingId,
+      expectedSpeakers,
+    } = p;
     const requestStartMs = Date.now();
     const timingsMs: Record<string, number> = {};
 
@@ -123,15 +144,15 @@ export class MeetingIngestService {
         const langParam = (lang ?? '').trim().toLowerCase();
         const effectiveLang = ['fr', 'en', 'ar'].includes(langParam) ? langParam : 'fr';
 
-        const useChunking = maxVadEndSeconds(vad.vad_segments) > 30 * 60;
+        const useVadGatedTranscribe = Array.isArray(vad.vad_segments) && vad.vad_segments.length > 0;
 
         this.meetingProgress.emit(meetingId, {
           step: 'who_speaks',
           message: 'Nous analysons qui parle, et à quel moment, tout au long de l’enregistrement…',
         });
         const diarizeStartMs = Date.now();
-        const diarize = await retryAsync(
-          () => this.aiService.runDiarize(wavBuffer, filename),
+        const diarize: any = await retryAsync(
+          () => (this.aiService.runDiarize as any)(wavBuffer, filename, expectedSpeakers),
           MeetingIngestService.AI_RETRIES,
           (attempt, error) => {
             this.logStructured('warn', 'ai_retry', meetingId, {
@@ -175,7 +196,7 @@ export class MeetingIngestService {
 
         this.meetingProgress.emit(meetingId, {
           step: 'transcribe',
-          message: useChunking
+          message: useVadGatedTranscribe
             ? 'Nous écoutons l’enregistrement par parties et transcrivons tout le contenu parlé…'
             : 'Nous écoutons l’enregistrement et transcrivons tout ce qui a été dit…',
         });
@@ -186,7 +207,7 @@ export class MeetingIngestService {
               wavBuffer,
               filename,
               effectiveLang,
-              useChunking ? vad.vad_segments : undefined,
+              useVadGatedTranscribe ? vad.vad_segments : undefined,
             ),
           MeetingIngestService.AI_RETRIES,
           (attempt, error) => {
@@ -201,9 +222,13 @@ export class MeetingIngestService {
         timingsMs.transcribe_diarize = (timingsMs.diarize ?? 0) + (timingsMs.transcribe ?? 0);
 
         if (transcribe?.ok) {
-          let transcriptText = (transcribe.full_text ?? '').trim();
-          if (!transcriptText && transcribe.segments?.length) {
-            transcriptText = transcribe.segments
+          const sanitizedSegments = Array.isArray(transcribe.segments)
+            ? transcribe.segments.map((s) => ({ ...s, text: sanitizeAsrText(s.text ?? '') }))
+            : [];
+
+          let transcriptText = sanitizeAsrText(transcribe.full_text ?? '');
+          if (!transcriptText && sanitizedSegments.length) {
+            transcriptText = sanitizedSegments
               .map((s) => (s.text ?? '').trim())
               .filter((t) => t.length > 0)
               .join(' ')
@@ -219,9 +244,9 @@ export class MeetingIngestService {
           if (transcriptText.length > 0) {
             body.transcript = transcriptText;
 
-            if (diarize?.ok && diarize.diarization_segments && transcribe.segments) {
+            if (diarize?.ok && diarize.diarization_segments && sanitizedSegments.length) {
               const rawMerged = mergeDiarizedTranscript(
-                transcribe.segments,
+                sanitizedSegments,
                 diarize.diarization_segments,
               );
               body.diarized_transcript = rawMerged.map((seg) => ({
@@ -230,25 +255,27 @@ export class MeetingIngestService {
                 speaker: nameMap[seg.speaker] ?? seg.speaker,
               }));
             } else {
-              body.transcript_segments = transcribe.segments;
+              body.transcript_segments = sanitizedSegments;
             }
 
             const summarizeStartMs = Date.now();
-            this.meetingProgress.emit(meetingId, {
-              step: 'summary',
-              message: 'Nous rédigeons une synthèse lisible de la réunion…',
-            });
-            const summarizer = await retryAsync(
-              () => this.aiService.runSummarize(transcriptText, effectiveLang),
-              MeetingIngestService.AI_RETRIES,
-              (attempt, error) => {
-                this.logStructured('warn', 'ai_retry', meetingId, {
-                  stage: 'summarize',
-                  attempt,
-                  error: error instanceof Error ? error.message : String(error),
-                });
-              },
-            );
+            // Summary step intentionally disabled for now to speed up pipeline.
+            // Keep previous implementation commented to restore quickly later.
+            // this.meetingProgress.emit(meetingId, {
+            //   step: 'summary',
+            //   message: 'Nous rédigeons une synthèse lisible de la réunion…',
+            // });
+            // const summarizer = await retryAsync(
+            //   () => this.aiService.runSummarize(transcriptText, effectiveLang),
+            //   MeetingIngestService.AI_RETRIES,
+            //   (attempt, error) => {
+            //     this.logStructured('warn', 'ai_retry', meetingId, {
+            //       stage: 'summarize',
+            //       attempt,
+            //       error: error instanceof Error ? error.message : String(error),
+            //     });
+            //   },
+            // );
             this.meetingProgress.emit(meetingId, {
               step: 'highlights',
               message: 'Nous repérons les points importants, les actions à suivre et les décisions…',
@@ -266,25 +293,22 @@ export class MeetingIngestService {
             );
             timingsMs.summarize_structured = elapsedMs(summarizeStartMs);
 
-            const pySummaryOk = summarizer?.ok === true;
-            let summaryModelUsed =
-              pySummaryOk && summarizer?.model_used ? summarizer.model_used : 'none';
-            let summaryContext = pySummaryOk ? (summarizer.context ?? '') : '';
-            let summaryKeyPoints = pySummaryOk ? (summarizer.key_points ?? []) : [];
-            if (transcriptText.length > 0 && !pySummaryOk) {
-              if (!summaryContext.trim()) {
-                summaryContext =
-                  transcriptText.slice(0, 2000) + (transcriptText.length > 2000 ? '…' : '');
-              }
-              if (summaryKeyPoints.length === 0) {
-                summaryKeyPoints = [
-                  summarizer?.error
-                    ? `Synthèse automatique indisponible : ${summarizer.error}`
-                    : 'Synthèse automatique indisponible — extrait brut du transcript ci-dessus.',
-                ];
-              }
-              summaryModelUsed = summarizer?.error ? 'erreur_synthese' : 'extrait_transcript';
-            }
+            // Previous summary mapping kept for easy re-enable with `summarizer`.
+            // const pySummaryOk = summarizer?.ok === true;
+            // const summaryModelUsed =
+            //   pySummaryOk && summarizer?.model_used ? summarizer.model_used : 'none';
+            // const summaryContext = pySummaryOk
+            //   ? (summarizer.context ?? '')
+            //   : transcriptText.slice(0, 2000) + (transcriptText.length > 2000 ? '…' : '');
+            // const summaryKeyPoints = pySummaryOk
+            //   ? (summarizer.key_points ?? [])
+            //   : ['Synthèse automatique indisponible — extrait brut du transcript ci-dessus.'];
+            const summaryModelUsed = 'disabled_temporarily';
+            const summaryContext =
+              transcriptText.slice(0, 2000) + (transcriptText.length > 2000 ? '…' : '');
+            const summaryKeyPoints = [
+              'Synthèse IA temporairement désactivée pour accélérer le pipeline.',
+            ];
             body.summary = buildSummaryTemplate(
               body.title as string,
               meetingDate,
@@ -304,7 +328,7 @@ export class MeetingIngestService {
               };
             }
           } else {
-            body.transcript_segments = transcribe.segments;
+            body.transcript_segments = sanitizedSegments;
             body.transcript_error =
               'Transcription vide : aucun texte exploitable pour le résumé (vérifiez la langue / le modèle Whisper).';
           }
@@ -354,6 +378,14 @@ export class MeetingIngestService {
         aiStatus:                    (body.ai_status as string | undefined),
       };
       const updateData: any = {
+        title:                       (body.title as string) ?? undefined,
+        file:                        filename,
+        participants:                String(body.participants ?? ''),
+        lang:                        (lang ?? 'fr'),
+        meetingDate:                 meetingDate,
+        userId:                      effectiveUserId,
+        categoryId:                  categoryId,
+        summaryModel:                effectiveSummaryModel,
         transcript:                  (body.transcript as string | undefined),
         detectedLanguage:            (body.detected_language as string | undefined),
         transcriptProcessingSeconds: (body.transcript_processing_seconds as number | undefined),

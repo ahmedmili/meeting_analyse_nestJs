@@ -36,7 +36,14 @@ export class SpeakersController {
   /** POST /speakers — enregistre un profil vocal */
   @Post()
   async createSpeaker(
-    @Body() body: { name: string; embedding: number[]; profile_id?: string },
+    @Body()
+    body: {
+      name: string;
+      embedding: number[];
+      profile_id?: string;
+      meeting_id?: string;
+      speaker_id?: string;
+    },
   ) {
     if (!body?.name?.trim()) throw new BadRequestException('name est requis');
     if (!Array.isArray(body.embedding) || body.embedding.length === 0) {
@@ -57,7 +64,8 @@ export class SpeakersController {
             embeddings: [...currentEmbeddings, body.embedding],
           },
         });
-        return { ok: true, profile_id: updated.id, name: updated.name };
+        const payload = await this.attachMeetingPatchPayload(body, updated.id, updated.name);
+        return { ok: true, profile_id: updated.id, name: updated.name, ...payload };
       }
     }
 
@@ -69,7 +77,77 @@ export class SpeakersController {
         ...(body.profile_id ? { id: body.profile_id } : {}),
       },
     });
-    return { ok: true, profile_id: profile.id, name: profile.name };
+    const payload = await this.attachMeetingPatchPayload(body, profile.id, profile.name);
+    return { ok: true, profile_id: profile.id, name: profile.name, ...payload };
+  }
+
+  private async attachMeetingPatchPayload(
+    body: { meeting_id?: string; speaker_id?: string },
+    profileId: string,
+    speakerName: string,
+  ): Promise<Record<string, unknown>> {
+    const meetingId = (body.meeting_id ?? '').trim();
+    const speakerId = (body.speaker_id ?? '').trim();
+    if (!meetingId || !speakerId) {
+      return {};
+    }
+    const meeting = await this.prisma.meeting.findUnique({
+      where: { id: meetingId },
+      select: {
+        id: true,
+        diarizedTranscript: true,
+        speakerInfo: true,
+      },
+    });
+    if (!meeting) {
+      return {};
+    }
+
+    const diarizedTranscript = Array.isArray(meeting.diarizedTranscript)
+      ? (meeting.diarizedTranscript as Record<string, unknown>[])
+      : [];
+    const patchedTranscript = diarizedTranscript.map((turn) => {
+      const turnSpeakerId =
+        (typeof turn['speaker_id'] === 'string' ? turn['speaker_id'] : '').trim() ||
+        (typeof turn['speaker'] === 'string' ? turn['speaker'] : '').trim();
+      if (turnSpeakerId !== speakerId) {
+        return turn;
+      }
+      return {
+        ...turn,
+        speaker_id: speakerId,
+        speaker: speakerName,
+      };
+    });
+
+    const speakerInfo =
+      meeting.speakerInfo && typeof meeting.speakerInfo === 'object'
+        ? ({ ...(meeting.speakerInfo as Record<string, any>) } as Record<string, any>)
+        : null;
+    if (speakerInfo && speakerInfo[speakerId] && typeof speakerInfo[speakerId] === 'object') {
+      speakerInfo[speakerId] = {
+        ...speakerInfo[speakerId],
+        name: speakerName,
+        profile_id: profileId,
+      };
+    }
+
+    await this.prisma.meeting.update({
+      where: { id: meetingId },
+      data: {
+        diarizedTranscript: patchedTranscript as any,
+        ...(speakerInfo ? { speakerInfo: speakerInfo as any } : {}),
+      },
+    });
+
+    return {
+      meeting_id: meetingId,
+      speaker_id: speakerId,
+      meeting_patch: {
+        diarized_transcript: patchedTranscript,
+        speaker_info: speakerInfo,
+      },
+    };
   }
 
   /** POST /speakers/enroll/preview — évalue un audio de référence sans enregistrer. */

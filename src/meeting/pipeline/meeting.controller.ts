@@ -2,6 +2,7 @@ import {
   Body,
   BadRequestException,
   Controller,
+  Delete,
   Get,
   NotFoundException,
   Param,
@@ -17,7 +18,7 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import type { Request } from 'express';
 import { ClerkAuthGuard } from '../../auth/clerk-auth.guard';
 import { existsSync } from 'fs';
-import { readFile } from 'fs/promises';
+import { readFile, unlink } from 'fs/promises';
 import { basename, join } from 'path';
 import { memoryStorage } from 'multer';
 import { AiService } from '../../ai/ai.service';
@@ -32,6 +33,8 @@ import { MeetingProgressService } from '../progress/meeting-progress.service';
 @UseGuards(ClerkAuthGuard)
 @Controller(['meeting', 'meetings'])
 export class MeetingController {
+  private static readonly reprocessInFlight = new Set<string>();
+
   constructor(
     private readonly aiService: AiService,
     private readonly prisma: PrismaService,
@@ -57,18 +60,84 @@ export class MeetingController {
     return (bodyUserId ?? '').trim() || 'default-user';
   }
 
+  private mapMeetingResponse(meeting: any): Record<string, unknown> {
+    const diarizedRaw = Array.isArray(meeting?.diarizedTranscript)
+      ? meeting.diarizedTranscript
+      : Array.isArray(meeting?.diarized_transcript)
+        ? meeting.diarized_transcript
+        : [];
+
+    const diarizedTranscript = diarizedRaw.map((seg: any) => ({
+      start: seg?.start,
+      end: seg?.end,
+      text: seg?.text,
+      speaker: seg?.speaker,
+      speaker_id: seg?.speaker_id ?? seg?.speaker,
+    }));
+
+    return {
+      id: meeting?.id,
+      title: meeting?.title,
+      file: meeting?.file,
+      participants: meeting?.participants,
+      lang: meeting?.lang,
+      meetingDate: meeting?.meetingDate,
+      userId: meeting?.userId,
+      categoryId: meeting?.categoryId,
+      summaryModel: meeting?.summaryModel,
+      transcript: meeting?.transcript,
+      detectedLanguage: meeting?.detectedLanguage,
+      transcriptProcessingSeconds: meeting?.transcriptProcessingSeconds,
+      diarizedTranscript,
+      speakerInfo: meeting?.speakerInfo ?? null,
+      summary: meeting?.summary ?? null,
+      structured: meeting?.structured ?? null,
+      aiStatus: meeting?.aiStatus,
+      createdAt: meeting?.createdAt,
+    };
+  }
+
   /** GET /meeting/:id — détails complets d'une réunion (résultats IA inclus). */
   @Get(':id')
   async getMeetingById(@Req() req: Request, @Param('id') id: string) {
     const meeting = await this.prisma.meeting.findUnique({ where: { id } });
     if (!meeting) throw new NotFoundException(`Réunion introuvable : ${id}`);
     assertMeetingVisibleToRequester(req, meeting.userId);
-    return meeting;
+    return this.mapMeetingResponse(meeting);
+  }
+
+  /** DELETE /meeting/:id — supprime une réunion et son audio stocké (si présent). */
+  @Delete(':id')
+  async deleteMeeting(@Req() req: Request, @Param('id') id: string) {
+    const meeting = await this.prisma.meeting.findUnique({ where: { id } });
+    if (!meeting) {
+      throw new NotFoundException(`Réunion introuvable : ${id}`);
+    }
+    assertMeetingVisibleToRequester(req, meeting.userId);
+
+    const fileName = (meeting.file ?? '').trim();
+    if (fileName) {
+      const filePath = join(MEETING_STORAGE_DIR, basename(fileName.replace(/\\/g, '/')));
+      if (existsSync(filePath)) {
+        try {
+          await unlink(filePath);
+        } catch {
+          // If file deletion fails, still remove DB row to avoid blocking user cleanup.
+        }
+      }
+    }
+
+    await this.prisma.meeting.delete({ where: { id } });
+    return { ok: true, id };
   }
 
   /** POST /meeting/:id/reprocess — relance le pipeline IA depuis l'audio WAV stocké. */
   @Post(':id/reprocess')
   async reprocessMeeting(@Req() req: Request, @Param('id') id: string) {
+    if (MeetingController.reprocessInFlight.has(id)) {
+      throw new BadRequestException('Un retraitement est déjà en cours pour cette réunion');
+    }
+    MeetingController.reprocessInFlight.add(id);
     const meeting = await this.prisma.meeting.findUnique({ where: { id } });
     if (!meeting) throw new NotFoundException(`Réunion introuvable : ${id}`);
     assertMeetingVisibleToRequester(req, meeting.userId);
@@ -130,12 +199,12 @@ export class MeetingController {
         step: 'transcribe',
         message: "Nous retranscrivons l'audio avec les paramètres mis à jour…",
       });
-      const useChunking = maxVadEndSeconds(vad.vad_segments) > 30 * 60;
+      const useVadGatedTranscribe = Array.isArray(vad.vad_segments) && vad.vad_segments.length > 0;
       const transcribe = await this.aiService.runTranscribeWithBuffer(
         wavBuffer,
         filename,
         effectiveLang,
-        useChunking ? vad.vad_segments : undefined,
+        useVadGatedTranscribe ? vad.vad_segments : undefined,
       );
       if (!transcribe?.ok) {
         throw new BadRequestException(transcribe?.error || 'Transcription échouée');
@@ -169,17 +238,22 @@ export class MeetingController {
         step: 'summary',
         message: 'Nous mettons à jour le résumé et les points clés…',
       });
-      const summarize = await this.aiService.runSummarize(transcriptText, effectiveLang);
+      // Summary call intentionally disabled for now to reduce reprocess latency.
+      // Keep code commented to restore quickly later:
+      // const summarize = await this.aiService.runSummarize(transcriptText, effectiveLang);
       const structured = await this.aiService.runStructured(transcriptText, effectiveLang);
       body['summary'] = buildSummaryTemplate(
         meeting.title ?? 'Réunion',
         meeting.meetingDate ?? '',
         participantsForSummary,
         {
-          context: summarize?.context ?? transcriptText.slice(0, 2000),
-          key_points: summarize?.key_points ?? [],
+          // context: summarize?.context ?? transcriptText.slice(0, 2000),
+          // key_points: summarize?.key_points ?? [],
+          context: transcriptText.slice(0, 2000),
+          key_points: ['Synthèse IA temporairement désactivée pour accélérer le pipeline.'],
         },
-        summarize?.model_used ?? 'default',
+        // summarize?.model_used ?? 'default',
+        'disabled_temporarily',
       );
       body['structured'] = structured?.ok
         ? {
@@ -222,7 +296,7 @@ export class MeetingController {
         message: 'Traitement terminé. Les nouveaux résultats sont prêts.',
         done: true,
       });
-      return updated;
+      return this.mapMeetingResponse(updated);
     } catch (error) {
       this.meetingProgress.emit(id, {
         step: 'error',
@@ -230,6 +304,8 @@ export class MeetingController {
         done: true,
       });
       throw error;
+    } finally {
+      MeetingController.reprocessInFlight.delete(id);
     }
   }
 
@@ -291,13 +367,49 @@ export class MeetingController {
     @Body('actual_format') actualFormat: string,
     @Body('format') format: string,
     @Body('client_meeting_id') clientMeetingId: string,
+    @Body('expected_speakers') expectedSpeakersInput?: string | number,
   ) {
+    const parsedExpectedSpeakers = Number.parseInt(String(expectedSpeakersInput ?? ''), 10);
+    const expectedSpeakers =
+      Number.isFinite(parsedExpectedSpeakers) && parsedExpectedSpeakers >= 2
+        ? Math.min(parsedExpectedSpeakers, 8)
+        : undefined;
+
     if (!file || !file.buffer) {
       throw new BadRequestException('Champ "audio" requis');
     }
     const effectiveUserId = this.resolveCreateUserId(req, userId);
     const effectiveSummaryModel = (summaryModel ?? '').trim() || 'default';
-    return this.meetingIngest.ingestFromUpload({
+    const meetingId =
+      (clientMeetingId ?? '').trim() ||
+      `meeting-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+    await this.prisma.meeting.upsert({
+      where: { id: meetingId },
+      create: {
+        id: meetingId,
+        title: title ?? `Enregistrement ${new Date().toISOString()}`,
+        userId: effectiveUserId,
+        categoryId: categoryId ?? null,
+        summaryModel: effectiveSummaryModel,
+        meetingDate: meetingDate ?? null,
+        lang: (lang ?? 'fr') || 'fr',
+        aiCalled: true,
+        aiStatus: 'processing',
+      },
+      update: {
+        title: title ?? undefined,
+        userId: effectiveUserId,
+        categoryId: categoryId ?? null,
+        summaryModel: effectiveSummaryModel,
+        meetingDate: meetingDate ?? null,
+        lang: (lang ?? 'fr') || 'fr',
+        aiCalled: true,
+        aiStatus: 'processing',
+      },
+    });
+
+    void this.meetingIngest.ingestFromUpload({
       file,
       effectiveUserId,
       effectiveSummaryModel,
@@ -307,7 +419,25 @@ export class MeetingController {
       lang,
       actualFormat,
       format,
-      clientMeetingId,
+      clientMeetingId: meetingId,
+      expectedSpeakers,
+    }).catch(async (error: unknown) => {
+      const msg = error instanceof Error ? error.message : String(error);
+      await this.prisma.meeting
+        .update({
+          where: { id: meetingId },
+          data: { aiCalled: true, aiStatus: 'error' },
+        })
+        .catch(() => undefined);
+      console.error(`[MeetingController] Background ingest failed for ${meetingId}:`, msg);
     });
+
+    return {
+      ok: true,
+      accepted: true,
+      meeting_id: meetingId,
+      ai_status: 'processing',
+      message: 'Traitement lancé en arrière-plan',
+    };
   }
 }

@@ -300,7 +300,11 @@ export class AiService {
   /**
    * Appelle la diarisation Python (POST /diarize) : qui parle quand.
    */
-  async runDiarize(buffer: Buffer, filename: string): Promise<DiarizeResponse | null> {
+  async runDiarize(
+    buffer: Buffer,
+    filename: string,
+    expectedSpeakers?: number,
+  ): Promise<DiarizeResponse | null> {
     if (!this.baseUrl) return null;
     if (!AiService.isAudioSupportedForAi(filename)) return null;
     // `/api/diarize` renvoie diarization_segments + speaker_info (embeddings + match profils Python)
@@ -310,6 +314,9 @@ export class AiService {
       const form = new FormData();
       const mime = this._mimeFromExt(path.extname(filename));
       form.append('audio', new Blob([new Uint8Array(buffer)], { type: mime }), filename);
+      if (Number.isFinite(expectedSpeakers) && (expectedSpeakers as number) >= 2) {
+        form.append('expected_speakers', String(Math.min(8, Number(expectedSpeakers))));
+      }
       const res = await fetch(url, { method: 'POST', body: form });
       if (!res.ok) {
         const text = await res.text();
