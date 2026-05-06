@@ -1,0 +1,72 @@
+import { Transform, Type } from 'class-transformer';
+import {
+  IsIn,
+  IsInt,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  Max,
+  MaxLength,
+  Min,
+} from 'class-validator';
+
+export class CreateMeetingDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  title?: string;
+
+  @IsOptional()
+  @IsString()
+  meeting_date?: string;
+
+  @IsOptional()
+  @IsString()
+  user_id?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  category_id?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  summary_model?: string;
+
+  @IsOptional()
+  @Transform(({ value }) => (value === '' ? undefined : value))
+  @IsString()
+  @IsIn(['fr', 'en', 'ar'])
+  lang?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  actual_format?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  format?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  client_meeting_id?: string;
+
+  @IsOptional()
+  @Transform(({ value }) => (value === '' ? undefined : value))
+  @Type(() => Number)
+  @IsInt()
+  @Min(2)
+  @Max(8)
+  expected_speakers?: number;
+}
+
+export class MeetingChatDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(8000)
+  message!: string;
+}

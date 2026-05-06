@@ -11,6 +11,15 @@ import { createHmac, timingSafeEqual } from 'crypto';
  */
 @Injectable()
 export class MeetingProgressTokenService {
+  private isTokenRequired(): boolean {
+    const force = (process.env.REQUIRE_PROGRESS_STREAM_TOKEN ?? '').toLowerCase();
+    if (force === 'true') return true;
+    if (force === 'false') return false;
+    const isProd = (process.env.NODE_ENV ?? '').toLowerCase() === 'production';
+    const hasClerk = !!(process.env.CLERK_SECRET_KEY ?? '').trim();
+    return isProd || hasClerk;
+  }
+
   getSecret(): string {
     return (process.env.PROGRESS_STREAM_SECRET ?? process.env.CLERK_SECRET_KEY ?? '').trim();
   }
@@ -27,7 +36,12 @@ export class MeetingProgressTokenService {
 
   verify(meetingId: string, token: string | undefined): void {
     const secret = this.getSecret();
-    if (!secret) return;
+    if (!secret) {
+      if (this.isTokenRequired()) {
+        throw new UnauthorizedException('Flux de progression non configuré (secret manquant)');
+      }
+      return;
+    }
     const value = (token ?? '').trim();
     if (!value.includes('.')) {
       throw new UnauthorizedException('Jeton de progression invalide');

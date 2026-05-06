@@ -19,8 +19,12 @@ export type MergedDiarizedSegment = {
   end: number;
   text: string;
   speaker: string;
+  is_overlap: boolean;
   speaker_conflict: boolean;
   speaker_confidence: number;
+  identity_confidence?: number | null;
+  identity_mode?: 'auto_assign' | 'suggest' | 'needs_review';
+  source_model?: string;
   speaker_assignment: 'overlap' | 'midpoint' | 'nearest' | 'unknown' | 'default';
 };
 
@@ -292,6 +296,7 @@ export function mergeDiarizedTranscript(
       end: seg.end,
       text: sanitizeAsrText(seg.text ?? ''),
       speaker: UNKNOWN_SPEAKER,
+      is_overlap: false,
       speaker_conflict: true,
       speaker_confidence: 0,
       speaker_assignment: 'default' as const,
@@ -310,6 +315,7 @@ export function mergeDiarizedTranscript(
         start: p.start,
         end: p.end,
         text: (p.text ?? '').trim(),
+        is_overlap: assign.speaker_conflict && assign.speaker_assignment === 'overlap',
         ...assign,
       });
     }

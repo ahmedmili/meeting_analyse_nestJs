@@ -34,6 +34,7 @@ export type EnrichedSpeakersForPipeline = {
     profile_match_source: 'python' | 'nest';
     voice_embedding_pipeline: SpeakerVoiceEmbeddingPipeline | null;
     voice_tier: ReturnType<typeof voiceTierFromPipeline>;
+    identity_mode: 'auto_assign' | 'suggest' | 'needs_review';
   }[];
   participants: string;
   speaker_matching: {
@@ -41,6 +42,13 @@ export type EnrichedSpeakersForPipeline = {
     voice_tier: ReturnType<typeof voiceTierFromPipeline>;
   } | null;
 };
+
+function toIdentityMode(confidence: number | null | undefined): 'auto_assign' | 'suggest' | 'needs_review' {
+  if (typeof confidence !== 'number' || Number.isNaN(confidence)) return 'needs_review';
+  if (confidence >= 0.9) return 'auto_assign';
+  if (confidence >= 0.75) return 'suggest';
+  return 'needs_review';
+}
 
 /**
  * Même logique que l’ingestion: enrichissement Prisma, cartes noms, participants, correspondances.
@@ -84,6 +92,7 @@ export async function enrichSpeakersAfterDiarization(
         profile_match_source: namedProfileMatchLayer(info),
         voice_embedding_pipeline: vPipe,
         voice_tier: vTier,
+        identity_mode: toIdentityMode(info.confidence),
       });
     } else {
       unknownSpeakers.push({

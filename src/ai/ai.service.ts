@@ -67,6 +67,7 @@ export interface SpeakerInfo {
   profile_id: string | null;
   confidence: number | null;
   embedding: number[];
+  identity_mode?: 'auto_assign' | 'suggest' | 'needs_review' | null;
   /** Service Python (fichier JSON ou PostgreSQL côté Python) */
   profile_match_source?: SpeakerProfileMatchSource | null;
   voice_embedding_pipeline?: SpeakerVoiceEmbeddingPipeline | null;
@@ -76,6 +77,19 @@ export interface DiarizeResponse {
   ok: boolean;
   diarization_segments?: DiarizeSegment[];
   speaker_info?: Record<string, SpeakerInfo>;
+  overlap?: {
+    overlap_ratio: number;
+    needs_overlap_branch: boolean;
+    overlap_duration_s: number;
+    total_speech_s: number;
+  };
+  overlap_strategy?: 'none' | 'detected_only' | 'separation_requested_metadata_only';
+  error?: string;
+}
+
+export interface AudioArtifactsExportResponse {
+  ok: boolean;
+  manifest?: Record<string, unknown>;
   error?: string;
 }
 
@@ -142,12 +156,87 @@ export interface MeetingChatResponse {
 
 @Injectable()
 export class AiService {
+  private static readonly HTTP_RETRIES = Number.parseInt(process.env.AI_HTTP_RETRIES ?? '2', 10) || 2;
+  private static readonly HTTP_BACKOFF_BASE_MS = Number.parseInt(process.env.AI_HTTP_BACKOFF_MS ?? '500', 10) || 500;
+
   private get baseUrl(): string {
     return AI_SERVICE_URL.replace(/\/$/, '');
   }
 
   isAvailable(): boolean {
     return !!this.baseUrl;
+  }
+
+  private _resolveTimeoutMs(
+    stage:
+      | 'health'
+      | 'vad'
+      | 'transcribe'
+      | 'diarize'
+      | 'summarize'
+      | 'structured'
+      | 'meeting_chat'
+      | 'speaker'
+      | 'artifacts',
+  ): number {
+    const byStage: Record<string, number> = {
+      health: Number.parseInt(process.env.AI_TIMEOUT_HEALTH_MS ?? '4000', 10) || 4000,
+      vad: Number.parseInt(process.env.AI_TIMEOUT_VAD_MS ?? '60000', 10) || 60000,
+      transcribe: Number.parseInt(process.env.AI_TIMEOUT_TRANSCRIBE_MS ?? '420000', 10) || 420000,
+      diarize: Number.parseInt(process.env.AI_TIMEOUT_DIARIZE_MS ?? '240000', 10) || 240000,
+      summarize: Number.parseInt(process.env.AI_TIMEOUT_SUMMARIZE_MS ?? '120000', 10) || 120000,
+      structured: Number.parseInt(process.env.AI_TIMEOUT_STRUCTURED_MS ?? '120000', 10) || 120000,
+      meeting_chat: Number.parseInt(process.env.AI_TIMEOUT_MEETING_CHAT_MS ?? '90000', 10) || 90000,
+      speaker: Number.parseInt(process.env.AI_TIMEOUT_SPEAKER_MS ?? '45000', 10) || 45000,
+      artifacts: Number.parseInt(process.env.AI_TIMEOUT_ARTIFACTS_MS ?? '600000', 10) || 600000,
+    };
+    return byStage[stage];
+  }
+
+  private async _sleep(ms: number): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  private async _requestJson<T>(
+    url: string,
+    init: RequestInit,
+    stage:
+      | 'health'
+      | 'vad'
+      | 'transcribe'
+      | 'diarize'
+      | 'summarize'
+      | 'structured'
+      | 'meeting_chat'
+      | 'speaker'
+      | 'artifacts',
+    retries: number = AiService.HTTP_RETRIES,
+  ): Promise<T> {
+    let lastError: unknown;
+    const timeoutMs = this._resolveTimeoutMs(stage);
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(`timeout:${stage}:${timeoutMs}ms`), timeoutMs);
+      try {
+        const res = await fetch(url, { ...init, signal: controller.signal });
+        if (!res.ok) {
+          const text = await res.text();
+          throw new Error(`[AI ${stage}] HTTP ${res.status} ${text || res.statusText}`);
+        }
+        return (await res.json()) as T;
+      } catch (error) {
+        lastError = error;
+        if (attempt < retries) {
+          const jitter = Math.floor(Math.random() * 150);
+          const backoffMs = AiService.HTTP_BACKOFF_BASE_MS * Math.pow(2, attempt) + jitter;
+          console.log(`[AI] retry ${stage} attempt=${attempt + 1}/${retries} backoff=${backoffMs}ms`);
+          await this._sleep(backoffMs);
+        }
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error(String(lastError));
   }
 
   /** Extensions audio pour lesquelles le service Python peut faire VAD/transcribe (conversion en WAV côté Python si besoin). */
@@ -177,9 +266,13 @@ export class AiService {
       // Test de connectivité d’abord (diagnostic)
       const healthUrl = `${this.baseUrl}/health`;
       try {
-        const healthRes = await fetch(healthUrl, { method: 'GET' });
-        if (!healthRes.ok) console.log('[AI] Health check HTTP', healthRes.status);
-        else console.log('[AI] Health OK – Python joignable');
+        const health = await this._requestJson<{ status?: string }>(
+          healthUrl,
+          { method: 'GET' },
+          'health',
+          0,
+        );
+        if (health?.status) console.log('[AI] Health OK – Python joignable');
       } catch (he: unknown) {
         const heMsg = he instanceof Error ? he.message : String(he);
         const heCode = he instanceof Error && (he as NodeJS.ErrnoException).code;
@@ -190,17 +283,14 @@ export class AiService {
       const mime = this._mimeFromExt(path.extname(filename));
       form.append('audio', new Blob([new Uint8Array(buffer)], { type: mime }), filename);
 
-      const res = await fetch(url, {
-        method: 'POST',
-        body: form,
-      });
-
-      if (!res.ok) {
-        const text = await res.text();
-        console.log('[AI] Python VAD erreur HTTP', res.status, text);
-        return { ok: false, error: text || res.statusText };
-      }
-      const json = (await res.json()) as VadResponse;
+      const json = await this._requestJson<VadResponse>(
+        url,
+        {
+          method: 'POST',
+          body: form,
+        },
+        'vad',
+      );
       if (json.ok) {
         console.log('[AI] Python VAD OK – segments:', json.vad_segments?.length ?? 0);
       } else {
@@ -250,13 +340,11 @@ export class AiService {
       if (vadSegments && vadSegments.length > 0) {
         form.append('vad_segments_json', JSON.stringify(vadSegments));
       }
-      const res = await fetch(url.toString(), { method: 'POST', body: form });
-      if (!res.ok) {
-        const text = await res.text();
-        console.log('[AI] Python Transcribe erreur HTTP', res.status, text);
-        return { ok: false, error: text || res.statusText };
-      }
-      const json = (await res.json()) as TranscribeResponse;
+      const json = await this._requestJson<TranscribeResponse>(
+        url.toString(),
+        { method: 'POST', body: form },
+        'transcribe',
+      );
       if (json.ok) {
         console.log('[AI] Python Transcribe OK – lang:', json.detected_language, 'segments:', json.segments?.length ?? 0);
       }
@@ -277,17 +365,15 @@ export class AiService {
     const url = `${this.baseUrl}/summarize`;
     console.log('[AI] Appel Python Summarize:', url);
     try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ transcript: transcript.trim(), lang: lang || 'fr' }),
-      });
-      if (!res.ok) {
-        const text = await res.text();
-        console.log('[AI] Python Summarize erreur HTTP', res.status, text);
-        return { ok: false, error: text || res.statusText };
-      }
-      const json = (await res.json()) as SummarizeResponse;
+      const json = await this._requestJson<SummarizeResponse>(
+        url,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ transcript: transcript.trim(), lang: lang || 'fr' }),
+        },
+        'summarize',
+      );
       if (json.ok) console.log('[AI] Python Summarize OK, context length:', json.context?.length ?? 0, '| key_points:', json.key_points?.length ?? 0);
       return json;
     } catch (e) {
@@ -300,6 +386,82 @@ export class AiService {
   /**
    * Appelle la diarisation Python (POST /diarize) : qui parle quand.
    */
+  /**
+   * Phase 1 (+ optional Phase 2) audio artifacts: per-speaker clips and manifest on disk.
+   * POST /api/audio-artifacts/export
+   */
+  async runExportAudioArtifacts(params: {
+    wavBuffer: Buffer;
+    filename: string;
+    meetingId: string;
+    storageDirAbs: string;
+    fullWavBasename: string;
+    diarizationSegments: unknown[];
+    runPhase1: boolean;
+    runPhase2: boolean;
+    overlapNeedsBranch: boolean;
+  }): Promise<AudioArtifactsExportResponse | null> {
+    if (!this.baseUrl) return null;
+    const url = `${this.baseUrl}/api/audio-artifacts/export`;
+    try {
+      const form = new FormData();
+      const mime = this._mimeFromExt(path.extname(params.filename));
+      form.append('audio', new Blob([new Uint8Array(params.wavBuffer)], { type: mime }), params.filename);
+      form.append('meeting_id', params.meetingId);
+      form.append('storage_dir', params.storageDirAbs);
+      form.append('full_wav_basename', params.fullWavBasename);
+      form.append('diarization_segments_json', JSON.stringify(params.diarizationSegments));
+      form.append('run_phase1', params.runPhase1 ? 'true' : 'false');
+      form.append('run_phase2', params.runPhase2 ? 'true' : 'false');
+      form.append('overlap_needs_branch', params.overlapNeedsBranch ? 'true' : 'false');
+      return await this._requestJson<AudioArtifactsExportResponse>(
+        url,
+        { method: 'POST', body: form },
+        'artifacts',
+      );
+    } catch (e) {
+      const err = e instanceof Error ? e.message : String(e);
+      console.log('[AI] export audio artifacts exception:', err);
+      return { ok: false, error: err };
+    }
+  }
+
+  /**
+   * Phase 2 only: reads WAV from disk on the Python side (no re-upload).
+   * POST /api/audio-artifacts/phase2-from-disk
+   */
+  async runPhase2AudioArtifactsFromDisk(params: {
+    meetingId: string;
+    storageDirAbs: string;
+    fullWavBasename: string;
+    diarizationSegments: unknown[];
+    overlapNeedsBranch: boolean;
+  }): Promise<AudioArtifactsExportResponse | null> {
+    if (!this.baseUrl) return null;
+    const url = `${this.baseUrl}/api/audio-artifacts/phase2-from-disk`;
+    const body = new URLSearchParams();
+    body.set('meeting_id', params.meetingId);
+    body.set('storage_dir', params.storageDirAbs);
+    body.set('full_wav_basename', params.fullWavBasename);
+    body.set('diarization_segments_json', JSON.stringify(params.diarizationSegments));
+    body.set('overlap_needs_branch', params.overlapNeedsBranch ? 'true' : 'false');
+    try {
+      return await this._requestJson<AudioArtifactsExportResponse>(
+        url,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: body.toString(),
+        },
+        'artifacts',
+      );
+    } catch (e) {
+      const err = e instanceof Error ? e.message : String(e);
+      console.log('[AI] phase2 audio artifacts exception:', err);
+      return { ok: false, error: err };
+    }
+  }
+
   async runDiarize(
     buffer: Buffer,
     filename: string,
@@ -317,13 +479,11 @@ export class AiService {
       if (Number.isFinite(expectedSpeakers) && (expectedSpeakers as number) >= 2) {
         form.append('expected_speakers', String(Math.min(8, Number(expectedSpeakers))));
       }
-      const res = await fetch(url, { method: 'POST', body: form });
-      if (!res.ok) {
-        const text = await res.text();
-        console.log('[AI] Python Diarize erreur HTTP', res.status, text);
-        return { ok: false, error: text || res.statusText };
-      }
-      const json = (await res.json()) as DiarizeResponse;
+      const json = await this._requestJson<DiarizeResponse>(
+        url,
+        { method: 'POST', body: form },
+        'diarize',
+      );
       if (json.ok) {
         console.log('[AI] Python Diarize OK – segments:', json.diarization_segments?.length ?? 0);
       }
@@ -343,17 +503,15 @@ export class AiService {
     const url = `${this.baseUrl}/structured`;
     console.log('[AI] Appel Python Structured:', url);
     try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ transcript: transcript.trim(), lang: lang || 'fr' }),
-      });
-      if (!res.ok) {
-        const text = await res.text();
-        console.log('[AI] Python Structured erreur HTTP', res.status, text);
-        return { ok: false, error: text || res.statusText };
-      }
-      const json = (await res.json()) as StructuredResponse;
+      const json = await this._requestJson<StructuredResponse>(
+        url,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ transcript: transcript.trim(), lang: lang || 'fr' }),
+        },
+        'structured',
+      );
       if (json.ok) {
         console.log(
           '[AI] Python Structured OK –',
@@ -382,22 +540,20 @@ export class AiService {
     if (!this.baseUrl) return null;
     const url = `${this.baseUrl}/meeting_chat`;
     try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: payload.message.trim(),
-          meeting_context: payload.meeting_context,
-          transcript_excerpt: payload.transcript_excerpt,
-          lang: payload.lang || 'fr',
-        }),
-      });
-      if (!res.ok) {
-        const text = await res.text();
-        console.log('[AI] Python meeting_chat erreur HTTP', res.status, text);
-        return { ok: false, error: text || res.statusText };
-      }
-      return (await res.json()) as MeetingChatResponse;
+      return await this._requestJson<MeetingChatResponse>(
+        url,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            message: payload.message.trim(),
+            meeting_context: payload.meeting_context,
+            transcript_excerpt: payload.transcript_excerpt,
+            lang: payload.lang || 'fr',
+          }),
+        },
+        'meeting_chat',
+      );
     } catch (e) {
       const err = e instanceof Error ? e.message : String(e);
       console.log('[AI] Python meeting_chat exception:', err);
@@ -409,8 +565,11 @@ export class AiService {
   async getSpeakers(): Promise<SpeakersListResponse | null> {
     if (!this.baseUrl) return null;
     try {
-      const res = await fetch(`${this.baseUrl}/api/speakers`);
-      return (await res.json()) as SpeakersListResponse;
+      return await this._requestJson<SpeakersListResponse>(
+        `${this.baseUrl}/api/speakers`,
+        { method: 'GET' },
+        'speaker',
+      );
     } catch (e) {
       console.log('[AI] getSpeakers exception:', e instanceof Error ? e.message : String(e));
       return null;
@@ -427,12 +586,15 @@ export class AiService {
     try {
       const body: Record<string, unknown> = { name, embedding };
       if (profileId) body['profile_id'] = profileId;
-      const res = await fetch(`${this.baseUrl}/api/speakers`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      return (await res.json()) as RegisterSpeakerResponse;
+      return await this._requestJson<RegisterSpeakerResponse>(
+        `${this.baseUrl}/api/speakers`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        },
+        'speaker',
+      );
     } catch (e) {
       console.log('[AI] registerSpeaker exception:', e instanceof Error ? e.message : String(e));
       return null;
@@ -443,8 +605,11 @@ export class AiService {
   async deleteSpeaker(profileId: string): Promise<{ ok: boolean } | null> {
     if (!this.baseUrl) return null;
     try {
-      const res = await fetch(`${this.baseUrl}/api/speakers/${profileId}`, { method: 'DELETE' });
-      return (await res.json()) as { ok: boolean };
+      return await this._requestJson<{ ok: boolean }>(
+        `${this.baseUrl}/api/speakers/${profileId}`,
+        { method: 'DELETE' },
+        'speaker',
+      );
     } catch (e) {
       console.log('[AI] deleteSpeaker exception:', e instanceof Error ? e.message : String(e));
       return null;
@@ -462,11 +627,14 @@ export class AiService {
       const form = new FormData();
       const mime = this._mimeFromExt(path.extname(filename));
       form.append('audio', new Blob([new Uint8Array(buffer)], { type: mime }), filename);
-      const res = await fetch(`${this.baseUrl}/api/speakers/enroll/preview`, {
-        method: 'POST',
-        body: form,
-      });
-      return (await res.json()) as EnrollSpeakerPreviewResponse;
+      return await this._requestJson<EnrollSpeakerPreviewResponse>(
+        `${this.baseUrl}/api/speakers/enroll/preview`,
+        {
+          method: 'POST',
+          body: form,
+        },
+        'speaker',
+      );
     } catch (e) {
       console.log('[AI] previewEnrollSpeaker exception:', e instanceof Error ? e.message : String(e));
       return null;
@@ -486,11 +654,14 @@ export class AiService {
       const mime = this._mimeFromExt(path.extname(filename));
       form.append('name', name);
       form.append('audio', new Blob([new Uint8Array(buffer)], { type: mime }), filename);
-      const res = await fetch(`${this.baseUrl}/api/speakers/enroll`, {
-        method: 'POST',
-        body: form,
-      });
-      return (await res.json()) as EnrollSpeakerResponse;
+      return await this._requestJson<EnrollSpeakerResponse>(
+        `${this.baseUrl}/api/speakers/enroll`,
+        {
+          method: 'POST',
+          body: form,
+        },
+        'speaker',
+      );
     } catch (e) {
       console.log('[AI] enrollSpeaker exception:', e instanceof Error ? e.message : String(e));
       return null;

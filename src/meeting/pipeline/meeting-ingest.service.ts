@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { writeFileSync } from 'fs';
-import { join } from 'path';
+import { writeFile } from 'fs/promises';
+import { join, resolve } from 'path';
 import { AiService } from '../../ai/ai.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { MeetingProgressService } from '../progress/meeting-progress.service';
@@ -39,6 +39,10 @@ export type MeetingIngestUploadParams = {
 @Injectable()
 export class MeetingIngestService {
   private static readonly AI_RETRIES = 1;
+  private static readonly MAX_CONCURRENT_INGEST =
+    Number.parseInt(process.env.MEETING_INGEST_CONCURRENCY ?? '2', 10) || 2;
+  private static readonly QUEUE_WAIT_TIMEOUT_MS =
+    Number.parseInt(process.env.MEETING_INGEST_QUEUE_TIMEOUT_MS ?? '180000', 10) || 180000;
   private readonly logger = new Logger(MeetingIngestService.name);
 
   constructor(
@@ -65,6 +69,161 @@ export class MeetingIngestService {
     else this.logger.log(line);
   }
 
+  private async sleep(ms: number): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  private async acquireIngestSlot(meetingId: string): Promise<void> {
+    const startedAt = Date.now();
+    while (Date.now() - startedAt < MeetingIngestService.QUEUE_WAIT_TIMEOUT_MS) {
+      const processing = await this.prisma.meeting.count({
+        where: { aiStatus: 'processing' },
+      });
+      if (processing < MeetingIngestService.MAX_CONCURRENT_INGEST) {
+        const claim = await this.prisma.meeting.updateMany({
+          where: { id: meetingId, aiStatus: 'queued' },
+          data: { aiStatus: 'processing', aiCalled: true },
+        });
+        if (claim.count > 0) {
+          return;
+        }
+      }
+      await this.sleep(750);
+    }
+    throw new Error('Ingest queue timeout');
+  }
+
+  private async markMeetingStatus(meetingId: string, aiStatus: string): Promise<void> {
+    await this.prisma.meeting
+      .update({
+        where: { id: meetingId },
+        data: { aiCalled: true, aiStatus },
+      })
+      .catch(() => undefined);
+  }
+
+  private isOverlapSeparationEnabled(): boolean {
+    const v = (process.env.OVERLAP_SEPARATION_ENABLED ?? '').toLowerCase();
+    return v === '1' || v === 'true' || v === 'yes';
+  }
+
+  private async updateMeetingAudioArtifactsPhase2(
+    meetingId: string,
+    storageDirAbs: string,
+    fullWavBasename: string,
+    diarizationSegments: unknown[],
+    overlapNeedsBranch: boolean,
+  ): Promise<void> {
+    const res = await this.aiService.runPhase2AudioArtifactsFromDisk({
+      meetingId,
+      storageDirAbs,
+      fullWavBasename,
+      diarizationSegments,
+      overlapNeedsBranch,
+    });
+    if (res?.ok && res.manifest) {
+      await this.prisma.meeting
+        .update({
+          where: { id: meetingId },
+          data: { audioArtifacts: res.manifest as object },
+        })
+        .catch(() => undefined);
+      this.logStructured('log', 'audio_artifacts_phase2_done', meetingId, {});
+    } else {
+      this.logStructured('warn', 'audio_artifacts_phase2_skip', meetingId, {
+        error: res?.error ?? 'unknown',
+      });
+    }
+  }
+
+  /**
+   * Phase 1 clips + manifest; prepares Phase 2 follow-up when env allows.
+   * Used by ingest and POST …/reprocess.
+   */
+  async exportAudioArtifactsPhase1(
+    meetingId: string,
+    wavBuffer: Buffer,
+    fullWavBasename: string,
+    diarize: {
+      ok?: boolean;
+      diarization_segments?: unknown[];
+      overlap?: { needs_overlap_branch?: boolean };
+    } | null,
+  ): Promise<{
+    manifest: object | undefined;
+    phase2FollowUp: { segments: unknown[]; overlapNeedsBranch: boolean } | undefined;
+  }> {
+    if (
+      !diarize?.ok ||
+      !Array.isArray(diarize.diarization_segments) ||
+      diarize.diarization_segments.length === 0
+    ) {
+      return { manifest: undefined, phase2FollowUp: undefined };
+    }
+
+    const segments = diarize.diarization_segments;
+
+    const art = await retryAsync(
+      () =>
+        this.aiService.runExportAudioArtifacts({
+          wavBuffer,
+          filename: fullWavBasename,
+          meetingId,
+          storageDirAbs: resolve(MEETING_STORAGE_DIR),
+          fullWavBasename,
+          diarizationSegments: segments,
+          runPhase1: true,
+          runPhase2: false,
+          overlapNeedsBranch: diarize?.overlap?.needs_overlap_branch === true,
+        }),
+      MeetingIngestService.AI_RETRIES,
+      (attempt, error) => {
+        this.logStructured('warn', 'ai_retry', meetingId, {
+          stage: 'audio_artifacts_phase1',
+          attempt,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      },
+    );
+
+    if (art?.ok && art.manifest) {
+      let phase2FollowUp: { segments: unknown[]; overlapNeedsBranch: boolean } | undefined;
+      if (this.isOverlapSeparationEnabled()) {
+        phase2FollowUp = {
+          segments,
+          overlapNeedsBranch: true, // kept for API compatibility; Python now runs full-audio phase2.
+        };
+      }
+      return { manifest: art.manifest as object, phase2FollowUp };
+    }
+    if (art && !art.ok) {
+      this.logStructured('warn', 'audio_artifacts_phase1_failed', meetingId, {
+        error: art.error ?? 'unknown',
+      });
+    }
+    return { manifest: undefined, phase2FollowUp: undefined };
+  }
+
+  /** Non-blocking Phase 2 separation after DB persist (ingest + reprocess). */
+  scheduleArtifactsPhase2Async(
+    meetingId: string,
+    fullWavBasename: string,
+    phase2FollowUp: { segments: unknown[]; overlapNeedsBranch: boolean } | undefined,
+  ): void {
+    if (!phase2FollowUp || !this.aiService.isAvailable()) return;
+    void this.updateMeetingAudioArtifactsPhase2(
+      meetingId,
+      resolve(MEETING_STORAGE_DIR),
+      fullWavBasename,
+      phase2FollowUp.segments,
+      phase2FollowUp.overlapNeedsBranch,
+    ).catch((err: unknown) =>
+      this.logStructured('warn', 'audio_artifacts_phase2_async', meetingId, {
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+  }
+
   /**
    * Pipeline complet: conversion WAV, VAD, diarisation, transcription, résumé, upsert Prisma, réponse client.
    */
@@ -84,16 +243,21 @@ export class MeetingIngestService {
     } = p;
     const requestStartMs = Date.now();
     const timingsMs: Record<string, number> = {};
-
-    ensureMeetingStorageDir();
+    let storedAudioArtifacts: object | undefined;
+    let phase2FollowUp: { segments: unknown[]; overlapNeedsBranch: boolean } | undefined;
+    try {
+      await this.markMeetingStatus(clientMeetingId, 'queued');
+      await this.acquireIngestSlot(clientMeetingId);
+      ensureMeetingStorageDir();
     const ext = '.wav';
     const unique = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     const filename = `meeting-${unique}${ext}`;
     const filePath = join(MEETING_STORAGE_DIR, filename);
     const wavBuffer = await convertAnyAudioToWav(file.buffer);
-    writeFileSync(filePath, wavBuffer);
+    await writeFile(filePath, wavBuffer);
 
     const meetingId = (clientMeetingId ?? '').trim() || `meeting-${unique}`;
+    // aiStatus is already atomically claimed to "processing" by acquireIngestSlot().
     this.logStructured('log', 'meeting_received', meetingId, {
       file: filename,
       received_format: (actualFormat || format || file.mimetype || '').toLowerCase(),
@@ -104,6 +268,7 @@ export class MeetingIngestService {
       step: 'received',
       message: 'Votre enregistrement a bien été reçu.',
     });
+    const stageEvents: Array<{ stage: string; started_at_ms: number; ended_at_ms?: number; ok?: boolean; error?: string }> = [];
     const body: Record<string, unknown> = {
       meeting_id: meetingId,
       id: meetingId,
@@ -120,6 +285,7 @@ export class MeetingIngestService {
     const extLower = ext.toLowerCase();
     const aiSupportedExt = ['.wav', '.webm', '.mp3', '.ogg', '.m4a', '.flac', '.mp4'];
     if (this.aiService.isAvailable() && aiSupportedExt.includes(extLower)) {
+      stageEvents.push({ stage: 'vad', started_at_ms: Date.now() });
       this.meetingProgress.emit(meetingId, {
         step: 'vad',
         message: 'Nous repérons les moments où il y a de la parole dans l’enregistrement…',
@@ -137,6 +303,8 @@ export class MeetingIngestService {
         },
       );
       timingsMs.vad = elapsedMs(vadStartMs);
+      stageEvents[stageEvents.length - 1].ended_at_ms = Date.now();
+      stageEvents[stageEvents.length - 1].ok = !!vad?.ok;
       body.ai_called = true;
       if (vad?.ok && vad.vad_segments && vad.vad_segments.length > 0) {
         body.vad_segments = vad.vad_segments;
@@ -146,6 +314,7 @@ export class MeetingIngestService {
 
         const useVadGatedTranscribe = Array.isArray(vad.vad_segments) && vad.vad_segments.length > 0;
 
+        stageEvents.push({ stage: 'diarize', started_at_ms: Date.now() });
         this.meetingProgress.emit(meetingId, {
           step: 'who_speaks',
           message: 'Nous analysons qui parle, et à quel moment, tout au long de l’enregistrement…',
@@ -163,12 +332,18 @@ export class MeetingIngestService {
           },
         );
         timingsMs.diarize = elapsedMs(diarizeStartMs);
+        stageEvents[stageEvents.length - 1].ended_at_ms = Date.now();
+        stageEvents[stageEvents.length - 1].ok = !!diarize?.ok;
 
         if (diarize?.ok && diarize.diarization_segments) {
           body.diarization_segments = diarize.diarization_segments;
         }
         if (diarize?.ok && diarize.speaker_info) {
           body.speaker_info = diarize.speaker_info;
+        }
+        if (diarize?.ok && diarize.overlap) {
+          body.overlap = diarize.overlap;
+          body.overlap_strategy = diarize.overlap_strategy ?? 'detected_only';
         }
 
         if (
@@ -193,7 +368,37 @@ export class MeetingIngestService {
         }
         body.participants = enriched.participants;
         const { nameMap } = enriched;
+        const identityBySpeaker = Object.fromEntries(
+          (enriched.pending_speaker_matches ?? []).map((m) => [
+            m.speaker_id,
+            {
+              identity_confidence: m.match_percent != null ? Number((m.match_percent / 100).toFixed(4)) : null,
+              identity_mode: m.identity_mode,
+            },
+          ]),
+        ) as Record<string, { identity_confidence: number | null; identity_mode: 'auto_assign' | 'suggest' | 'needs_review' }>;
 
+        if (diarize?.ok && Array.isArray(diarize.diarization_segments) && diarize.diarization_segments.length > 0) {
+          stageEvents.push({ stage: 'audio_artifacts_phase1', started_at_ms: Date.now() });
+          const artStart = Date.now();
+          const { manifest, phase2FollowUp: p2 } = await this.exportAudioArtifactsPhase1(
+            meetingId,
+            wavBuffer,
+            filename,
+            diarize,
+          );
+          phase2FollowUp = p2;
+          timingsMs.audio_artifacts_phase1 = elapsedMs(artStart);
+          const artEv = stageEvents[stageEvents.length - 1];
+          artEv.ended_at_ms = Date.now();
+          artEv.ok = manifest != null;
+          if (manifest) {
+            storedAudioArtifacts = manifest;
+            body.audioArtifacts = storedAudioArtifacts;
+          }
+        }
+
+        stageEvents.push({ stage: 'transcribe', started_at_ms: Date.now() });
         this.meetingProgress.emit(meetingId, {
           step: 'transcribe',
           message: useVadGatedTranscribe
@@ -219,6 +424,8 @@ export class MeetingIngestService {
           },
         );
         timingsMs.transcribe = elapsedMs(transcribeStartMs);
+        stageEvents[stageEvents.length - 1].ended_at_ms = Date.now();
+        stageEvents[stageEvents.length - 1].ok = !!transcribe?.ok;
         timingsMs.transcribe_diarize = (timingsMs.diarize ?? 0) + (timingsMs.transcribe ?? 0);
 
         if (transcribe?.ok) {
@@ -253,6 +460,8 @@ export class MeetingIngestService {
                 ...seg,
                 speaker_id: seg.speaker,
                 speaker: nameMap[seg.speaker] ?? seg.speaker,
+                identity_confidence: identityBySpeaker[seg.speaker]?.identity_confidence ?? null,
+                identity_mode: identityBySpeaker[seg.speaker]?.identity_mode ?? 'needs_review',
               }));
             } else {
               body.transcript_segments = sanitizedSegments;
@@ -276,6 +485,7 @@ export class MeetingIngestService {
             //     });
             //   },
             // );
+            stageEvents.push({ stage: 'structured', started_at_ms: Date.now() });
             this.meetingProgress.emit(meetingId, {
               step: 'highlights',
               message: 'Nous repérons les points importants, les actions à suivre et les décisions…',
@@ -292,6 +502,8 @@ export class MeetingIngestService {
               },
             );
             timingsMs.summarize_structured = elapsedMs(summarizeStartMs);
+            stageEvents[stageEvents.length - 1].ended_at_ms = Date.now();
+            stageEvents[stageEvents.length - 1].ok = !!structured?.ok;
 
             // Previous summary mapping kept for easy re-enable with `summarizer`.
             // const pySummaryOk = summarizer?.ok === true;
@@ -350,6 +562,7 @@ export class MeetingIngestService {
           : 'no file path';
     }
 
+    stageEvents.push({ stage: 'db_save', started_at_ms: Date.now() });
     this.meetingProgress.emit(meetingId, {
       step: 'saving',
       message: 'Nous enregistrons la réunion et le compte-rendu dans votre espace…',
@@ -401,6 +614,10 @@ export class MeetingIngestService {
         createData.speakerInfo = body.speaker_info as object;
         updateData.speakerInfo = body.speaker_info as object;
       }
+      if (storedAudioArtifacts !== undefined) {
+        createData.audioArtifacts = storedAudioArtifacts;
+        updateData.audioArtifacts = storedAudioArtifacts;
+      }
 
       await this.prisma.meeting.upsert({
         where: { id: meetingId },
@@ -409,7 +626,9 @@ export class MeetingIngestService {
       });
       timingsMs.db = elapsedMs(dbStartMs);
       timingsMs.total = elapsedMs(requestStartMs);
-      body.processing_metrics = { timings_ms: timingsMs };
+      stageEvents[stageEvents.length - 1].ended_at_ms = Date.now();
+      stageEvents[stageEvents.length - 1].ok = true;
+      body.processing_metrics = { timings_ms: timingsMs, stages: stageEvents };
       this.logStructured('log', 'meeting_saved', meetingId, {
         ai_called: body.ai_called ?? false,
         ai_status: body.ai_status ?? null,
@@ -420,6 +639,9 @@ export class MeetingIngestService {
         message: 'C’est terminé : votre réunion est enregistrée.',
         done: true,
       });
+      await this.markMeetingStatus(meetingId, 'ok');
+
+      this.scheduleArtifactsPhase2Async(meetingId, filename, phase2FollowUp);
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
       const code = (e as any)?.code ?? '';
@@ -427,7 +649,10 @@ export class MeetingIngestService {
       this.logger.error(`[DB] Sauvegarde échouée pour ${meetingId} — ${code} ${msg}`, (e as any)?.stack);
       body.db_error = `${code} ${msg} ${JSON.stringify(meta)}`;
       timingsMs.total = elapsedMs(requestStartMs);
-      body.processing_metrics = { timings_ms: timingsMs };
+      stageEvents[stageEvents.length - 1].ended_at_ms = Date.now();
+      stageEvents[stageEvents.length - 1].ok = false;
+      stageEvents[stageEvents.length - 1].error = msg;
+      body.processing_metrics = { timings_ms: timingsMs, stages: stageEvents };
       this.logStructured('error', 'meeting_save_failed', meetingId, {
         code,
         error: msg,
@@ -438,8 +663,11 @@ export class MeetingIngestService {
         message: 'L’enregistrement n’a pas pu être sauvegardé. Vous pouvez réessayer.',
         done: true,
       });
+      await this.markMeetingStatus(meetingId, 'error');
     }
-
-    return body;
+      return body;
+    } finally {
+      // Slot is represented by aiStatus=processing and released by final status transition.
+    }
   }
 }

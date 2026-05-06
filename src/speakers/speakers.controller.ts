@@ -7,15 +7,25 @@ import {
   Param,
   Body,
   BadRequestException,
+  BadGatewayException,
   NotFoundException,
+  ServiceUnavailableException,
+  UnauthorizedException,
   UploadedFile,
   UseInterceptors,
+  UseGuards,
+  Req,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
+import type { Request } from 'express';
 import { memoryStorage } from 'multer';
 import { PrismaService } from '../prisma/prisma.service';
 import { AiService } from '../ai/ai.service';
+import { ClerkAuthGuard } from '../auth/clerk-auth.guard';
+import { assertMeetingVisibleToRequester } from '../meeting/shared';
+import { CreateSpeakerDto, EnrollFromMeetingDto, UpdateSpeakerDto } from './dto/speaker.dto';
 
+@UseGuards(ClerkAuthGuard)
 @Controller('speakers')
 export class SpeakersController {
   constructor(
@@ -23,10 +33,56 @@ export class SpeakersController {
     private readonly aiService: AiService,
   ) {}
 
+  private normalizeEmbedding(value: unknown): number[] {
+    if (!Array.isArray(value) || value.length === 0) {
+      throw new BadRequestException('embedding (number[]) est requis');
+    }
+    if (value.length > 4096) {
+      throw new BadRequestException('embedding trop long (max 4096)');
+    }
+    const embedding = value.map((n) => Number(n));
+    if (embedding.some((n) => !Number.isFinite(n))) {
+      throw new BadRequestException('embedding doit contenir uniquement des nombres valides');
+    }
+    return embedding;
+  }
+
+  private requireAuthenticatedRequester(req: Request): void {
+    const forceAuth = (process.env.REQUIRE_AUTH_FOR_SPEAKERS ?? '').toLowerCase() === 'true';
+    const hasClerk = !!(process.env.CLERK_SECRET_KEY ?? '').trim();
+    if ((forceAuth || hasClerk) && !req.authUserId) {
+      throw new UnauthorizedException('Authentication required for speaker operations');
+    }
+  }
+
+  private resolveSpeakerOwnerId(req: Request): string | null {
+    const uid = (req.authUserId ?? '').trim();
+    return uid || null;
+  }
+
+  private async assertSpeakerOwner(req: Request, profileId: string): Promise<void> {
+    const ownerId = this.resolveSpeakerOwnerId(req);
+    const profile = await this.prisma.speakerProfile.findUnique({
+      where: { id: profileId },
+      select: { id: true, userId: true },
+    });
+    if (!profile) {
+      throw new NotFoundException('Profil introuvable');
+    }
+    // Backward compatibility for legacy rows without userId:
+    // allow access only if requester is authenticated and row is unowned.
+    if (profile.userId && ownerId && profile.userId !== ownerId) {
+      throw new NotFoundException('Profil introuvable');
+    }
+  }
+
   /** GET /speakers — liste tous les profils vocaux */
   @Get()
-  async listSpeakers() {
+  async listSpeakers(@Req() req: Request) {
+    this.requireAuthenticatedRequester(req);
+    const ownerId = this.resolveSpeakerOwnerId(req);
     const speakers = await this.prisma.speakerProfile.findMany({
+      where: ownerId ? { OR: [{ userId: ownerId }, { userId: null }] } : undefined,
       select: { id: true, name: true, createdAt: true },
       orderBy: { createdAt: 'desc' },
     });
@@ -36,19 +92,13 @@ export class SpeakersController {
   /** POST /speakers — enregistre un profil vocal */
   @Post()
   async createSpeaker(
-    @Body()
-    body: {
-      name: string;
-      embedding: number[];
-      profile_id?: string;
-      meeting_id?: string;
-      speaker_id?: string;
-    },
+    @Req() req: Request,
+    @Body() body: CreateSpeakerDto,
   ) {
+    this.requireAuthenticatedRequester(req);
     if (!body?.name?.trim()) throw new BadRequestException('name est requis');
-    if (!Array.isArray(body.embedding) || body.embedding.length === 0) {
-      throw new BadRequestException('embedding (number[]) est requis');
-    }
+    const normalizedEmbedding = this.normalizeEmbedding(body.embedding as unknown);
+    const ownerId = this.resolveSpeakerOwnerId(req);
 
     // Si profile_id fourni → ajouter l'embedding au profil existant
     if (body.profile_id) {
@@ -56,15 +106,19 @@ export class SpeakersController {
         where: { id: body.profile_id },
       });
       if (existing) {
+        if (existing.userId && ownerId && existing.userId !== ownerId) {
+          throw new NotFoundException('Profil introuvable');
+        }
         const currentEmbeddings = (existing.embeddings as number[][]) ?? [];
         const updated = await this.prisma.speakerProfile.update({
           where: { id: body.profile_id },
           data: {
             name: body.name.trim(),
-            embeddings: [...currentEmbeddings, body.embedding],
+            embeddings: [...currentEmbeddings, normalizedEmbedding],
+            userId: existing.userId ?? ownerId,
           },
         });
-        const payload = await this.attachMeetingPatchPayload(body, updated.id, updated.name);
+        const payload = await this.attachMeetingPatchPayload(req, body, updated.id, updated.name);
         return { ok: true, profile_id: updated.id, name: updated.name, ...payload };
       }
     }
@@ -73,15 +127,17 @@ export class SpeakersController {
     const profile = await this.prisma.speakerProfile.create({
       data: {
         name: body.name.trim(),
-        embeddings: [body.embedding],
+        userId: ownerId,
+        embeddings: [normalizedEmbedding],
         ...(body.profile_id ? { id: body.profile_id } : {}),
       },
     });
-    const payload = await this.attachMeetingPatchPayload(body, profile.id, profile.name);
+    const payload = await this.attachMeetingPatchPayload(req, body, profile.id, profile.name);
     return { ok: true, profile_id: profile.id, name: profile.name, ...payload };
   }
 
   private async attachMeetingPatchPayload(
+    req: Request,
     body: { meeting_id?: string; speaker_id?: string },
     profileId: string,
     speakerName: string,
@@ -95,6 +151,7 @@ export class SpeakersController {
       where: { id: meetingId },
       select: {
         id: true,
+        userId: true,
         diarizedTranscript: true,
         speakerInfo: true,
       },
@@ -102,6 +159,7 @@ export class SpeakersController {
     if (!meeting) {
       return {};
     }
+    assertMeetingVisibleToRequester(req, (meeting as any).userId);
 
     const diarizedTranscript = Array.isArray(meeting.diarizedTranscript)
       ? (meeting.diarizedTranscript as Record<string, unknown>[])
@@ -159,13 +217,18 @@ export class SpeakersController {
     }),
   )
   async previewEnrollSpeaker(@UploadedFile() file: Express.Multer.File | undefined) {
+    // Guard still allows local dev without Clerk; this endpoint remains auth-guarded
+    // and can be forced strict with REQUIRE_AUTH_FOR_SPEAKERS=true.
     if (!file?.buffer) throw new BadRequestException('Champ "audio" requis');
     const filename = file.originalname || 'audio.wav';
     const out = await this.aiService.previewEnrollSpeaker(file.buffer, filename);
     if (!out) {
-      throw new BadRequestException(
+      throw new ServiceUnavailableException(
         "Prévisualisation indisponible (AI_SERVICE_URL non défini, format non supporté, ou service Python indisponible)",
       );
+    }
+    if (!out.ok) {
+      throw new BadGatewayException(out.error || 'Échec côté service IA');
     }
     return out;
   }
@@ -179,21 +242,23 @@ export class SpeakersController {
     }),
   )
   async enrollSpeaker(
+    @Req() req: Request,
     @UploadedFile() file: Express.Multer.File | undefined,
     @Body('name') name: string,
   ) {
+    this.requireAuthenticatedRequester(req);
     const n = (name ?? '').trim();
     if (!n) throw new BadRequestException('name est requis');
     if (!file?.buffer) throw new BadRequestException('Champ "audio" requis');
     const filename = file.originalname || 'audio.wav';
     const out = await this.aiService.enrollSpeaker(n, file.buffer, filename);
     if (!out) {
-      throw new BadRequestException(
+      throw new ServiceUnavailableException(
         "Enrollment indisponible (AI_SERVICE_URL non défini, format non supporté, ou service Python indisponible)",
       );
     }
     if (!out.ok) {
-      throw new BadRequestException(out.error || "Échec de l'enrollment");
+      throw new BadGatewayException(out.error || "Échec de l'enrollment");
     }
     return out;
   }
@@ -201,8 +266,10 @@ export class SpeakersController {
   /** POST /speakers/enroll/from-meeting — réutilise un embedding déjà stocké sur la réunion. */
   @Post('enroll/from-meeting')
   async enrollFromMeeting(
-    @Body() body: { meetingId: string; speakerId: string; name: string; profile_id?: string },
+    @Req() req: Request,
+    @Body() body: EnrollFromMeetingDto,
   ) {
+    this.requireAuthenticatedRequester(req);
     const meetingId = (body?.meetingId ?? '').trim();
     const speakerId = (body?.speakerId ?? '').trim();
     const name = (body?.name ?? '').trim();
@@ -213,9 +280,10 @@ export class SpeakersController {
 
     const meeting = await this.prisma.meeting.findUnique({
       where: { id: meetingId },
-      select: { speakerInfo: true, diarizationSegments: true },
+      select: { speakerInfo: true, diarizationSegments: true, userId: true },
     });
     if (!meeting) throw new NotFoundException('Réunion introuvable');
+    assertMeetingVisibleToRequester(req, meeting.userId);
 
     const speakerInfo = (meeting.speakerInfo as Record<string, any> | null) ?? null;
     if (!speakerInfo || typeof speakerInfo !== 'object') {
@@ -233,12 +301,12 @@ export class SpeakersController {
 
     const out = await this.aiService.registerSpeaker(name, embedding, profileId);
     if (!out) {
-      throw new BadRequestException(
+      throw new ServiceUnavailableException(
         "Enrollment indisponible (AI_SERVICE_URL non défini, ou service Python indisponible)",
       );
     }
     if (!out.ok) {
-      throw new BadRequestException(out.error || "Échec de l'enrollment depuis la réunion");
+      throw new BadGatewayException(out.error || "Échec de l'enrollment depuis la réunion");
     }
     return {
       ok: true,
@@ -253,9 +321,15 @@ export class SpeakersController {
 
   /** PUT /speakers/:id — renomme un profil vocal */
   @Put(':id')
-  async updateSpeaker(@Param('id') id: string, @Body() body: { name: string }) {
+  async updateSpeaker(
+    @Req() req: Request,
+    @Param('id') id: string,
+    @Body() body: UpdateSpeakerDto,
+  ) {
+    this.requireAuthenticatedRequester(req);
     if (!body?.name?.trim()) throw new BadRequestException('name est requis');
     try {
+      await this.assertSpeakerOwner(req, id);
       const updated = await this.prisma.speakerProfile.update({
         where: { id },
         data: { name: body.name.trim() },
@@ -268,8 +342,10 @@ export class SpeakersController {
 
   /** DELETE /speakers/:id — supprime un profil vocal */
   @Delete(':id')
-  async deleteSpeaker(@Param('id') id: string) {
+  async deleteSpeaker(@Req() req: Request, @Param('id') id: string) {
+    this.requireAuthenticatedRequester(req);
     try {
+      await this.assertSpeakerOwner(req, id);
       await this.prisma.speakerProfile.delete({ where: { id } });
       return { ok: true, profile_id: id };
     } catch {

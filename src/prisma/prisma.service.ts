@@ -10,7 +10,13 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
       await this.$connect();
       this.logger.log('PostgreSQL connecté');
     } catch (e) {
-      this.logger.error('Connexion PostgreSQL échouée :', e instanceof Error ? e.message : String(e));
+      const message = e instanceof Error ? e.message : String(e);
+      this.logger.error('Connexion PostgreSQL échouée :', message);
+      const allowStartupWithoutDb = (process.env.ALLOW_STARTUP_WITHOUT_DB ?? '').toLowerCase() === 'true';
+      if (!allowStartupWithoutDb) {
+        throw e;
+      }
+      this.logger.warn('ALLOW_STARTUP_WITHOUT_DB=true: application démarrée malgré indisponibilité DB.');
     }
   }
 

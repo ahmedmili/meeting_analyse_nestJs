@@ -30,6 +30,8 @@ model Meeting {
   summary                     Json?
   structured                  Json?
   vadSegments                 Json?    @map("vad_segments")
+  /// Phase 1/2 audio artifacts: paths, per-speaker clips, overlap stems (see Python manifest).
+  audioArtifacts              Json?    @map("audio_artifacts")
   aiCalled                    Boolean? @default(false) @map("ai_called")
   aiStatus                    String?  @map("ai_status")
 
@@ -43,11 +45,13 @@ model Meeting {
 model SpeakerProfile {
   id         String   @id @default(uuid())
   name       String
+  userId     String?  @map("user_id")
   /// Liste d'embeddings MFCC (vecteurs float 40-dim) pour ce locuteur
   embeddings Json
 
   createdAt  DateTime @default(now()) @map("created_at")
   updatedAt  DateTime @updatedAt      @map("updated_at")
 
+  @@index([userId], map: "speaker_profiles_user_id_idx")
   @@map("speaker_profiles")
 }

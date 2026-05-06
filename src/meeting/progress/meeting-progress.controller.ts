@@ -5,6 +5,7 @@ import {
   Param,
   Query,
   Req,
+  ServiceUnavailableException,
   Sse,
   UnauthorizedException,
   UseGuards,
@@ -32,7 +33,7 @@ export class MeetingProgressController {
   ): { token: string } {
     const secret = this.progressTokens.getSecret();
     if (!secret) {
-      return { token: '' };
+      throw new ServiceUnavailableException('PROGRESS_STREAM_SECRET manquant');
     }
     const uid = req.authUserId;
     if (!uid) throw new UnauthorizedException();

@@ -1,5 +1,6 @@
 import {
   Body,
+  BadGatewayException,
   BadRequestException,
   Controller,
   Delete,
@@ -29,11 +30,13 @@ import { MeetingIngestService } from './meeting-ingest.service';
 import { enrichSpeakersAfterDiarization } from './meeting-speaker-enrichment.util';
 import { assertMeetingVisibleToRequester, MEETING_STORAGE_DIR } from '../shared';
 import { MeetingProgressService } from '../progress/meeting-progress.service';
+import { CreateMeetingDto, MeetingChatDto } from './dto/meeting.dto';
 
 @UseGuards(ClerkAuthGuard)
 @Controller(['meeting', 'meetings'])
 export class MeetingController {
-  private static readonly reprocessInFlight = new Set<string>();
+  private static readonly MAX_UPLOAD_BYTES =
+    Number.parseInt(process.env.MEETING_UPLOAD_MAX_BYTES ?? '', 10) || 200 * 1024 * 1024;
 
   constructor(
     private readonly aiService: AiService,
@@ -90,6 +93,9 @@ export class MeetingController {
       transcriptProcessingSeconds: meeting?.transcriptProcessingSeconds,
       diarizedTranscript,
       speakerInfo: meeting?.speakerInfo ?? null,
+      audioArtifacts: meeting?.audioArtifacts ?? null,
+      overlap: meeting?.overlap ?? null,
+      overlapStrategy: meeting?.overlapStrategy ?? null,
       summary: meeting?.summary ?? null,
       structured: meeting?.structured ?? null,
       aiStatus: meeting?.aiStatus,
@@ -134,13 +140,18 @@ export class MeetingController {
   /** POST /meeting/:id/reprocess — relance le pipeline IA depuis l'audio WAV stocké. */
   @Post(':id/reprocess')
   async reprocessMeeting(@Req() req: Request, @Param('id') id: string) {
-    if (MeetingController.reprocessInFlight.has(id)) {
+    const existing = await this.prisma.meeting.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundException(`Réunion introuvable : ${id}`);
+    assertMeetingVisibleToRequester(req, existing.userId);
+
+    const claim = await this.prisma.meeting.updateMany({
+      where: { id, NOT: { aiStatus: 'processing' } },
+      data: { aiCalled: true, aiStatus: 'processing' },
+    });
+    if (claim.count === 0) {
       throw new BadRequestException('Un retraitement est déjà en cours pour cette réunion');
     }
-    MeetingController.reprocessInFlight.add(id);
-    const meeting = await this.prisma.meeting.findUnique({ where: { id } });
-    if (!meeting) throw new NotFoundException(`Réunion introuvable : ${id}`);
-    assertMeetingVisibleToRequester(req, meeting.userId);
+    const meeting = existing;
     if (!meeting.file) throw new BadRequestException('Aucun audio disponible');
 
     const filePath = join(MEETING_STORAGE_DIR, basename(meeting.file.replace(/\\/g, '/')));
@@ -168,8 +179,14 @@ export class MeetingController {
         message: "Nous vérifions d'abord où la voix est présente dans l'audio…",
       });
       const vad = await this.aiService.runVadWithBuffer(wavBuffer, filename);
-      if (!vad?.ok || !vad.vad_segments?.length) {
-        throw new BadRequestException(vad?.error || 'VAD échoué');
+      if (!vad) {
+        throw new ServiceUnavailableException('Service IA indisponible pendant VAD');
+      }
+      if (!vad.ok) {
+        throw new BadGatewayException(vad.error || 'Échec VAD côté service IA');
+      }
+      if (!vad.vad_segments?.length) {
+        throw new BadRequestException('Aucune parole détectée (VAD vide)');
       }
       body['vad_segments'] = vad.vad_segments;
 
@@ -184,6 +201,10 @@ export class MeetingController {
       if (diarize?.ok && diarize.speaker_info) {
         body['speaker_info'] = diarize.speaker_info;
       }
+      if (diarize?.ok && diarize.overlap) {
+        body['overlap'] = diarize.overlap;
+        body['overlap_strategy'] = diarize.overlap_strategy ?? 'detected_only';
+      }
 
       this.meetingProgress.emit(id, {
         step: 'match_names',
@@ -191,9 +212,33 @@ export class MeetingController {
       });
       const enriched = await enrichSpeakersAfterDiarization(this.prisma, diarize);
       const { nameMap } = enriched;
+      const identityBySpeaker = Object.fromEntries(
+        (enriched.pending_speaker_matches ?? []).map((m) => [
+          m.speaker_id,
+          {
+            identity_confidence: m.match_percent != null ? Number((m.match_percent / 100).toFixed(4)) : null,
+            identity_mode: m.identity_mode,
+          },
+        ]),
+      ) as Record<string, { identity_confidence: number | null; identity_mode: 'auto_assign' | 'suggest' | 'needs_review' }>;
       const participantsFromEnrichment = (enriched.participants ?? '').trim();
       const participantsForSummary =
         participantsFromEnrichment || (meeting.participants ?? '') || '';
+
+      let reprocessAudioArtifacts: object | undefined;
+      let reprocessPhase2FollowUp: { segments: unknown[]; overlapNeedsBranch: boolean } | undefined;
+      if (diarize?.ok && this.aiService.isAvailable()) {
+        this.meetingProgress.emit(id, {
+          step: 'audio_artifacts',
+          message: 'Nous exportons les extraits audio par locuteur…',
+        });
+        const art = await this.meetingIngest.exportAudioArtifactsPhase1(id, wavBuffer, filename, diarize);
+        reprocessAudioArtifacts = art.manifest;
+        reprocessPhase2FollowUp = art.phase2FollowUp;
+        if (art.manifest) {
+          body['audioArtifacts'] = art.manifest;
+        }
+      }
 
       this.meetingProgress.emit(id, {
         step: 'transcribe',
@@ -206,8 +251,11 @@ export class MeetingController {
         effectiveLang,
         useVadGatedTranscribe ? vad.vad_segments : undefined,
       );
-      if (!transcribe?.ok) {
-        throw new BadRequestException(transcribe?.error || 'Transcription échouée');
+      if (!transcribe) {
+        throw new ServiceUnavailableException('Service IA indisponible pendant transcription');
+      }
+      if (!transcribe.ok) {
+        throw new BadGatewayException(transcribe.error || 'Échec transcription côté service IA');
       }
 
       const transcriptText =
@@ -231,6 +279,8 @@ export class MeetingController {
           ...seg,
           speaker_id: seg.speaker,
           speaker: nameMap[seg.speaker] ?? seg.speaker,
+          identity_confidence: identityBySpeaker[seg.speaker]?.identity_confidence ?? null,
+          identity_mode: identityBySpeaker[seg.speaker]?.identity_mode ?? 'needs_review',
         }));
       }
 
@@ -285,11 +335,16 @@ export class MeetingController {
       if (body['speaker_info'] !== undefined) {
         updateData.speakerInfo = body['speaker_info'] as object;
       }
+      if (reprocessAudioArtifacts !== undefined) {
+        updateData.audioArtifacts = reprocessAudioArtifacts;
+      }
 
       const updated = await this.prisma.meeting.update({
         where: { id },
         data: updateData,
       });
+
+      this.meetingIngest.scheduleArtifactsPhase2Async(id, filename, reprocessPhase2FollowUp);
 
       this.meetingProgress.emit(id, {
         step: 'saved',
@@ -298,14 +353,18 @@ export class MeetingController {
       });
       return this.mapMeetingResponse(updated);
     } catch (error) {
+      await this.prisma.meeting
+        .update({
+          where: { id },
+          data: { aiCalled: true, aiStatus: 'error' },
+        })
+        .catch(() => undefined);
       this.meetingProgress.emit(id, {
         step: 'error',
         message: 'Le retraitement a échoué. Vérifiez les logs et réessayez.',
         done: true,
       });
       throw error;
-    } finally {
-      MeetingController.reprocessInFlight.delete(id);
     }
   }
 
@@ -314,13 +373,13 @@ export class MeetingController {
   async meetingChat(
     @Req() req: Request,
     @Param('id') id: string,
-    @Body('message') message: string,
+    @Body() body: MeetingChatDto,
   ): Promise<{ reply: string; model_used?: string }> {
     const meeting = await this.prisma.meeting.findUnique({ where: { id } });
     if (!meeting) throw new NotFoundException(`Réunion introuvable : ${id}`);
     assertMeetingVisibleToRequester(req, meeting.userId);
 
-    const msg = (message ?? '').trim();
+    const msg = (body?.message ?? '').trim();
     if (!msg) throw new BadRequestException('message requis');
     if (msg.length > 8000) throw new BadRequestException('message trop long (max 8000 caractères)');
 
@@ -343,7 +402,7 @@ export class MeetingController {
       throw new ServiceUnavailableException('Service IA indisponible (AI_SERVICE_URL non défini ou injoignable)');
     }
     if (!out.ok || !(out.reply ?? '').trim()) {
-      throw new BadRequestException(out.error || 'Réponse IA vide');
+      throw new BadGatewayException(out.error || 'Réponse IA invalide depuis le service IA');
     }
     return { reply: (out.reply ?? '').trim(), model_used: out.model_used };
   }
@@ -352,60 +411,58 @@ export class MeetingController {
   @UseInterceptors(
     FileInterceptor('audio', {
       storage: memoryStorage(),
-      limits: { fileSize: 500 * 1024 * 1024 }, // 500 MB
+      limits: { fileSize: MeetingController.MAX_UPLOAD_BYTES },
     }),
   )
   async createMeeting(
     @Req() req: Request,
     @UploadedFile() file: Express.Multer.File | undefined,
-    @Body('title') title: string,
-    @Body('meeting_date') meetingDate: string,
-    @Body('user_id') userId: string,
-    @Body('category_id') categoryId: string,
-    @Body('summary_model') summaryModel: string,
-    @Body('lang') lang: string,
-    @Body('actual_format') actualFormat: string,
-    @Body('format') format: string,
-    @Body('client_meeting_id') clientMeetingId: string,
-    @Body('expected_speakers') expectedSpeakersInput?: string | number,
+    @Body() body: CreateMeetingDto,
   ) {
-    const parsedExpectedSpeakers = Number.parseInt(String(expectedSpeakersInput ?? ''), 10);
-    const expectedSpeakers =
-      Number.isFinite(parsedExpectedSpeakers) && parsedExpectedSpeakers >= 2
-        ? Math.min(parsedExpectedSpeakers, 8)
-        : undefined;
+    const expectedSpeakers = body?.expected_speakers;
 
     if (!file || !file.buffer) {
       throw new BadRequestException('Champ "audio" requis');
     }
-    const effectiveUserId = this.resolveCreateUserId(req, userId);
-    const effectiveSummaryModel = (summaryModel ?? '').trim() || 'default';
+    const effectiveUserId = this.resolveCreateUserId(req, body?.user_id);
+    const effectiveSummaryModel = (body?.summary_model ?? '').trim() || 'default';
     const meetingId =
-      (clientMeetingId ?? '').trim() ||
+      (body?.client_meeting_id ?? '').trim() ||
       `meeting-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+    const existing = await this.prisma.meeting.findUnique({ where: { id: meetingId } });
+    if (existing?.aiStatus === 'processing' || existing?.aiStatus === 'queued') {
+      return {
+        ok: true,
+        accepted: true,
+        meeting_id: meetingId,
+        ai_status: existing.aiStatus,
+        message: 'Une ingestion est déjà en cours pour cette réunion',
+      };
+    }
 
     await this.prisma.meeting.upsert({
       where: { id: meetingId },
       create: {
         id: meetingId,
-        title: title ?? `Enregistrement ${new Date().toISOString()}`,
+        title: body?.title ?? `Enregistrement ${new Date().toISOString()}`,
         userId: effectiveUserId,
-        categoryId: categoryId ?? null,
+        categoryId: body?.category_id ?? null,
         summaryModel: effectiveSummaryModel,
-        meetingDate: meetingDate ?? null,
-        lang: (lang ?? 'fr') || 'fr',
+        meetingDate: body?.meeting_date ?? null,
+        lang: (body?.lang ?? 'fr') || 'fr',
         aiCalled: true,
-        aiStatus: 'processing',
+        aiStatus: 'queued',
       },
       update: {
-        title: title ?? undefined,
+        title: body?.title ?? undefined,
         userId: effectiveUserId,
-        categoryId: categoryId ?? null,
+        categoryId: body?.category_id ?? null,
         summaryModel: effectiveSummaryModel,
-        meetingDate: meetingDate ?? null,
-        lang: (lang ?? 'fr') || 'fr',
+        meetingDate: body?.meeting_date ?? null,
+        lang: (body?.lang ?? 'fr') || 'fr',
         aiCalled: true,
-        aiStatus: 'processing',
+        aiStatus: 'queued',
       },
     });
 
@@ -413,12 +470,12 @@ export class MeetingController {
       file,
       effectiveUserId,
       effectiveSummaryModel,
-      title,
-      meetingDate,
-      categoryId,
-      lang,
-      actualFormat,
-      format,
+      title: body?.title ?? '',
+      meetingDate: body?.meeting_date ?? '',
+      categoryId: body?.category_id ?? '',
+      lang: body?.lang ?? 'fr',
+      actualFormat: body?.actual_format ?? '',
+      format: body?.format ?? '',
       clientMeetingId: meetingId,
       expectedSpeakers,
     }).catch(async (error: unknown) => {
