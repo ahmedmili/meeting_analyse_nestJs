@@ -4,14 +4,18 @@ import { join, resolve } from 'path';
 import { AiService } from '../../ai/ai.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { MeetingProgressService } from '../progress/meeting-progress.service';
-import { mergeDiarizedTranscript } from './diarize-transcript-merge.util';
 import {
   buildSummaryTemplate,
   elapsedMs,
-  maxVadEndSeconds,
   retryAsync,
 } from './meeting-pipeline-helpers.util';
 import { enrichSpeakersAfterDiarization } from './meeting-speaker-enrichment.util';
+import {
+  buildTranscriptAndDiarizedFromWhisperx,
+  mergeMfccEmbeddingsIntoWhisperxSpeakers,
+  whisperxToDiarizationResultLike,
+  whisperxToDiarizationSegments,
+} from './whisperx-pipeline-mapper.util';
 import { convertAnyAudioToWav, ensureMeetingStorageDir, MEETING_STORAGE_DIR } from '../shared';
 
 function sanitizeAsrText(text: string): string {
@@ -102,6 +106,44 @@ export class MeetingIngestService {
       .catch(() => undefined);
   }
 
+  /**
+   * Statut IA final après pipeline : ok si transcript persisté, partial si artefacts
+   * sans texte, error si échec WhisperX / transcription vide.
+   */
+  private deriveIngestAiStatus(body: Record<string, unknown>): string {
+    const transcript = String(body['transcript'] ?? '').trim();
+    if (transcript.length > 0) {
+      return 'ok';
+    }
+    const aiCalled = body['ai_called'] === true;
+    if (!aiCalled) {
+      return String(body['ai_skip_reason'] ?? '').trim() ? 'skipped' : 'no_ai';
+    }
+    const hasArtifacts =
+      body['audioArtifacts'] != null ||
+      (Array.isArray(body['diarization_segments']) && body['diarization_segments'].length > 0);
+    const hasSpeakerInfo =
+      body['speaker_info'] != null &&
+      typeof body['speaker_info'] === 'object' &&
+      Object.keys(body['speaker_info'] as object).length > 0;
+    if (hasArtifacts || hasSpeakerInfo) {
+      return 'partial';
+    }
+    if (body['transcript_error']) {
+      return 'error';
+    }
+    return 'error';
+  }
+
+  /** Efface les champs IA en BDD uniquement si cette ingestion n’a pas produit de transcript. */
+  private applyEmptyIaFieldsOnUpdate(updateData: Record<string, unknown>): void {
+    updateData['transcript'] = null;
+    updateData['diarizedTranscript'] = null;
+    updateData['diarizationSegments'] = null;
+    updateData['summary'] = null;
+    updateData['structured'] = null;
+  }
+
   private isOverlapSeparationEnabled(): boolean {
     const v = (process.env.OVERLAP_SEPARATION_ENABLED ?? '').toLowerCase();
     return v === '1' || v === 'true' || v === 'yes';
@@ -146,7 +188,7 @@ export class MeetingIngestService {
     fullWavBasename: string,
     diarize: {
       ok?: boolean;
-      diarization_segments?: unknown[];
+      diarization_segments?: unknown;
       overlap?: { needs_overlap_branch?: boolean };
     } | null,
   ): Promise<{
@@ -191,7 +233,7 @@ export class MeetingIngestService {
       if (this.isOverlapSeparationEnabled()) {
         phase2FollowUp = {
           segments,
-          overlapNeedsBranch: true, // kept for API compatibility; Python now runs full-audio phase2.
+          overlapNeedsBranch: true,
         };
       }
       return { manifest: art.manifest as object, phase2FollowUp };
@@ -225,7 +267,279 @@ export class MeetingIngestService {
   }
 
   /**
-   * Pipeline complet: conversion WAV, VAD, diarisation, transcription, résumé, upsert Prisma, réponse client.
+   * Cœur du pipeline IA : appelle WhisperX (transcription + diarization) et MFCC
+   * (embeddings pour matching profils) en parallèle, fusionne les embeddings,
+   * enrichit via Prisma, produit transcript + diarized_transcript + structured
+   * et exporte les artefacts audio Phase1 (Phase2 planifié plus tard si activé).
+   *
+   * Met à jour `body` en place (mêmes clés que l'ancienne pipeline pour ne pas
+   * casser le frontend Angular ni la persistance Prisma).
+   */
+  async applyWhisperxPipeline(
+    meetingId: string,
+    wavBuffer: Buffer,
+    filename: string,
+    effectiveLang: string,
+    meetingDate: string,
+    expectedSpeakers: number | undefined,
+    body: Record<string, unknown>,
+    timingsMs: Record<string, number>,
+    stageEvents: Array<{
+      stage: string;
+      started_at_ms: number;
+      ended_at_ms?: number;
+      ok?: boolean;
+      error?: string;
+    }>,
+  ): Promise<{
+    phase2FollowUp: { segments: unknown[]; overlapNeedsBranch: boolean } | undefined;
+    storedAudioArtifacts: object | undefined;
+  }> {
+    let phase2FollowUp: { segments: unknown[]; overlapNeedsBranch: boolean } | undefined;
+    let storedAudioArtifacts: object | undefined;
+
+    const parallelStart = Date.now();
+    stageEvents.push({ stage: 'whisperx_pipeline', started_at_ms: parallelStart });
+    stageEvents.push({ stage: 'diarize_mfcc', started_at_ms: parallelStart });
+    this.meetingProgress.emit(meetingId, {
+      step: 'who_speaks',
+      message:
+        'Nous analysons les locuteurs et transcrivons chaque intervention (pipeline WhisperX)…',
+    });
+    // Sequential by default: parallel WhisperX + /diarize races on torch/torchvision (Windows).
+    const runWhisperx = () =>
+      retryAsync(
+        () =>
+          this.aiService.runWhisperxPipeline(wavBuffer, filename, effectiveLang, {
+            minSpeakers: expectedSpeakers,
+            maxSpeakers: expectedSpeakers,
+          }),
+        MeetingIngestService.AI_RETRIES,
+        (attempt, error) => {
+          this.logStructured('warn', 'ai_retry', meetingId, {
+            stage: 'whisperx_pipeline',
+            attempt,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        },
+      );
+    const runDiarize = () =>
+      retryAsync(
+        () => this.aiService.runDiarize(wavBuffer, filename, expectedSpeakers),
+        MeetingIngestService.AI_RETRIES,
+        (attempt, error) => {
+          this.logStructured('warn', 'ai_retry', meetingId, {
+            stage: 'diarize_mfcc',
+            attempt,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        },
+      );
+
+    const parallelWxDiarize =
+      (process.env.PARALLEL_WHISPERX_DIARIZE ?? '').trim().toLowerCase() === 'true';
+    let whisperx: Awaited<ReturnType<typeof runWhisperx>>;
+    let diarize: Awaited<ReturnType<typeof runDiarize>>;
+    if (parallelWxDiarize) {
+      [whisperx, diarize] = await Promise.all([runWhisperx(), runDiarize()]);
+    } else {
+      this.meetingProgress.emit(meetingId, {
+        step: 'whisperx',
+        message:
+          'Transcription WhisperX en cours (5 à 15 min selon la durée de l’audio, ne fermez pas l’application)…',
+      });
+      whisperx = await runWhisperx();
+      if (whisperx?.ok) {
+        this.meetingProgress.emit(meetingId, {
+          step: 'diarize',
+          message: 'Transcription terminée. Analyse des voix et rapprochement des profils…',
+        });
+      } else {
+        this.meetingProgress.emit(meetingId, {
+          step: 'diarize',
+          message: 'WhisperX incomplet — tentative d’analyse des voix en secours…',
+        });
+      }
+      diarize = await runDiarize();
+    }
+    const parallelElapsed = elapsedMs(parallelStart);
+    timingsMs.whisperx_pipeline = parallelElapsed;
+    timingsMs.diarize_mfcc = parallelElapsed;
+    timingsMs.transcribe_diarize = parallelElapsed;
+    const endedAt = Date.now();
+    const wxEv = stageEvents.find((e) => e.stage === 'whisperx_pipeline');
+    const diaEv = stageEvents.find((e) => e.stage === 'diarize_mfcc');
+    if (wxEv) {
+      wxEv.ended_at_ms = endedAt;
+      wxEv.ok = !!whisperx?.ok;
+      if (!whisperx?.ok) wxEv.error = whisperx?.error;
+    }
+    if (diaEv) {
+      diaEv.ended_at_ms = endedAt;
+      diaEv.ok = !!diarize?.ok;
+      if (!diarize?.ok) diaEv.error = diarize?.error;
+    }
+
+    const enrichedSpeakerInfo = mergeMfccEmbeddingsIntoWhisperxSpeakers(
+      whisperx?.segments ?? [],
+      diarize ?? null,
+    );
+    const derivedDiarizationSegments = whisperxToDiarizationSegments(whisperx ?? undefined);
+    const diarizeLike = whisperxToDiarizationResultLike(whisperx ?? undefined, enrichedSpeakerInfo);
+
+    if (whisperx?.ok) {
+      body.diarization_segments = derivedDiarizationSegments;
+      body.speaker_info = enrichedSpeakerInfo;
+    }
+
+    if (whisperx?.ok && Object.keys(enrichedSpeakerInfo).length > 0) {
+      this.meetingProgress.emit(meetingId, {
+        step: 'match_names',
+        message:
+          'Nous comparons ces voix avec les personnes que vous avez déjà identifiées lors d’enregistrements précédents…',
+      });
+    }
+
+    const enriched = await enrichSpeakersAfterDiarization(this.prisma, diarizeLike);
+    if (enriched.speaker_matching) {
+      body.speaker_matching = enriched.speaker_matching;
+    }
+    if (enriched.unknown_speakers.length > 0) {
+      body.unknown_speakers = enriched.unknown_speakers;
+    }
+    if (enriched.pending_speaker_matches.length > 0) {
+      body.pending_speaker_matches = enriched.pending_speaker_matches;
+    }
+    body.participants = enriched.participants;
+    const { nameMap } = enriched;
+    const identityBySpeaker = Object.fromEntries(
+      (enriched.pending_speaker_matches ?? []).map((m) => [
+        m.speaker_id,
+        {
+          identity_confidence:
+            m.match_percent != null ? Number((m.match_percent / 100).toFixed(4)) : null,
+          identity_mode: m.identity_mode,
+        },
+      ]),
+    ) as Record<
+      string,
+      { identity_confidence: number | null; identity_mode: 'auto_assign' | 'suggest' | 'needs_review' }
+    >;
+
+    if (whisperx?.ok && derivedDiarizationSegments.length > 0) {
+      stageEvents.push({ stage: 'audio_artifacts_phase1', started_at_ms: Date.now() });
+      const artStart = Date.now();
+      const { manifest, phase2FollowUp: p2 } = await this.exportAudioArtifactsPhase1(
+        meetingId,
+        wavBuffer,
+        filename,
+        {
+          ok: true,
+          diarization_segments: derivedDiarizationSegments,
+          overlap: undefined,
+        },
+      );
+      phase2FollowUp = p2;
+      timingsMs.audio_artifacts_phase1 = elapsedMs(artStart);
+      const artEv = stageEvents[stageEvents.length - 1];
+      artEv.ended_at_ms = Date.now();
+      artEv.ok = manifest != null;
+      if (manifest) {
+        storedAudioArtifacts = manifest as object;
+        body.audioArtifacts = storedAudioArtifacts;
+      }
+    }
+
+    stageEvents.push({ stage: 'transcribe', started_at_ms: Date.now() });
+    this.meetingProgress.emit(meetingId, {
+      step: 'transcribe',
+      message: 'Nous finalisons le texte et les points clés…',
+    });
+    const transcribeEv = stageEvents[stageEvents.length - 1];
+
+    if (whisperx?.ok) {
+      const { transcriptText, diarizedRows } = buildTranscriptAndDiarizedFromWhisperx(
+        whisperx ?? undefined,
+        sanitizeAsrText,
+        nameMap,
+        identityBySpeaker,
+      );
+      body.detected_language = whisperx.language ?? effectiveLang;
+      const elapsedWx = whisperx.metrics?.elapsed_s;
+      body.transcript_processing_seconds =
+        typeof elapsedWx === 'number' ? elapsedWx : timingsMs.whisperx_pipeline / 1000;
+
+      if (transcriptText.length > 0) {
+        body.transcript = transcriptText;
+        body.diarized_transcript = diarizedRows;
+
+        const summarizeStartMs = Date.now();
+        stageEvents.push({ stage: 'structured', started_at_ms: Date.now() });
+        this.meetingProgress.emit(meetingId, {
+          step: 'highlights',
+          message: 'Nous repérons les points importants, les actions à suivre et les décisions…',
+        });
+        const structured = await retryAsync(
+          () => this.aiService.runStructured(transcriptText, effectiveLang),
+          MeetingIngestService.AI_RETRIES,
+          (attempt, error) => {
+            this.logStructured('warn', 'ai_retry', meetingId, {
+              stage: 'structured',
+              attempt,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          },
+        );
+        timingsMs.summarize_structured = elapsedMs(summarizeStartMs);
+        const structEv = stageEvents[stageEvents.length - 1];
+        structEv.ended_at_ms = Date.now();
+        structEv.ok = !!structured?.ok;
+
+        const summaryModelUsed = 'disabled_temporarily';
+        const summaryContext =
+          transcriptText.slice(0, 2000) + (transcriptText.length > 2000 ? '…' : '');
+        const summaryKeyPoints = [
+          'Synthèse IA temporairement désactivée pour accélérer le pipeline.',
+        ];
+        body.summary = buildSummaryTemplate(
+          body.title as string,
+          meetingDate,
+          String(body.participants ?? ''),
+          {
+            context: summaryContext,
+            key_points: summaryKeyPoints,
+          },
+          summaryModelUsed,
+        );
+
+        if (structured?.ok) {
+          body.structured = {
+            key_points: structured.key_points ?? [],
+            actions: structured.actions ?? [],
+            decisions: structured.decisions ?? [],
+          };
+        }
+
+        transcribeEv.ended_at_ms = Date.now();
+        transcribeEv.ok = true;
+      } else {
+        body.transcript_error =
+          'Transcription vide : aucun texte exploitable dans les segments du pipeline WhisperX.';
+        transcribeEv.ended_at_ms = Date.now();
+        transcribeEv.ok = false;
+      }
+    } else {
+      body.transcript_error = whisperx?.error ?? 'Échec pipeline WhisperX côté service IA';
+      transcribeEv.ended_at_ms = Date.now();
+      transcribeEv.ok = false;
+    }
+
+    return { phase2FollowUp, storedAudioArtifacts };
+  }
+
+  /**
+   * Pipeline complet: conversion WAV, WhisperX + MFCC diarize (parallèle),
+   * structured, upsert Prisma, réponse client.
    */
   async ingestFromUpload(p: MeetingIngestUploadParams): Promise<Record<string, unknown>> {
     const {
@@ -249,422 +563,214 @@ export class MeetingIngestService {
       await this.markMeetingStatus(clientMeetingId, 'queued');
       await this.acquireIngestSlot(clientMeetingId);
       ensureMeetingStorageDir();
-    const ext = '.wav';
-    const unique = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-    const filename = `meeting-${unique}${ext}`;
-    const filePath = join(MEETING_STORAGE_DIR, filename);
-    const wavBuffer = await convertAnyAudioToWav(file.buffer);
-    await writeFile(filePath, wavBuffer);
+      const ext = '.wav';
+      const unique = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      const filename = `meeting-${unique}${ext}`;
+      const filePath = join(MEETING_STORAGE_DIR, filename);
+      const wavBuffer = await convertAnyAudioToWav(file.buffer);
+      await writeFile(filePath, wavBuffer);
 
-    const meetingId = (clientMeetingId ?? '').trim() || `meeting-${unique}`;
-    // aiStatus is already atomically claimed to "processing" by acquireIngestSlot().
-    this.logStructured('log', 'meeting_received', meetingId, {
-      file: filename,
-      received_format: (actualFormat || format || file.mimetype || '').toLowerCase(),
-      audio_bytes: file.buffer.length,
-      stored_audio_bytes: wavBuffer.length,
-    });
-    this.meetingProgress.emit(meetingId, {
-      step: 'received',
-      message: 'Votre enregistrement a bien été reçu.',
-    });
-    const stageEvents: Array<{ stage: string; started_at_ms: number; ended_at_ms?: number; ok?: boolean; error?: string }> = [];
-    const body: Record<string, unknown> = {
-      meeting_id: meetingId,
-      id: meetingId,
-      title: title ?? `Enregistrement ${new Date().toISOString()}`,
-      file: filename,
-      participants: '',
-      meeting_date: meetingDate,
-      user_id: effectiveUserId,
-      category_id: categoryId,
-      summary_model: effectiveSummaryModel,
-      lang: lang ?? 'fr',
-    };
-
-    const extLower = ext.toLowerCase();
-    const aiSupportedExt = ['.wav', '.webm', '.mp3', '.ogg', '.m4a', '.flac', '.mp4'];
-    if (this.aiService.isAvailable() && aiSupportedExt.includes(extLower)) {
-      stageEvents.push({ stage: 'vad', started_at_ms: Date.now() });
-      this.meetingProgress.emit(meetingId, {
-        step: 'vad',
-        message: 'Nous repérons les moments où il y a de la parole dans l’enregistrement…',
+      const meetingId = (clientMeetingId ?? '').trim() || `meeting-${unique}`;
+      this.logStructured('log', 'meeting_received', meetingId, {
+        file: filename,
+        received_format: (actualFormat || format || file.mimetype || '').toLowerCase(),
+        audio_bytes: file.buffer.length,
+        stored_audio_bytes: wavBuffer.length,
       });
-      const vadStartMs = Date.now();
-      const vad = await retryAsync(
-        () => this.aiService.runVadWithBuffer(wavBuffer, filename),
-        MeetingIngestService.AI_RETRIES,
-        (attempt, error) => {
-          this.logStructured('warn', 'ai_retry', meetingId, {
-            stage: 'vad',
-            attempt,
-            error: error instanceof Error ? error.message : String(error),
+      this.meetingProgress.emit(meetingId, {
+        step: 'received',
+        message: 'Votre enregistrement a bien été reçu.',
+      });
+      const stageEvents: Array<{
+        stage: string;
+        started_at_ms: number;
+        ended_at_ms?: number;
+        ok?: boolean;
+        error?: string;
+      }> = [];
+      const body: Record<string, unknown> = {
+        meeting_id: meetingId,
+        id: meetingId,
+        title: title ?? `Enregistrement ${new Date().toISOString()}`,
+        file: filename,
+        participants: '',
+        meeting_date: meetingDate,
+        user_id: effectiveUserId,
+        category_id: categoryId,
+        summary_model: effectiveSummaryModel,
+        lang: lang ?? 'fr',
+      };
+
+      const extLower = ext.toLowerCase();
+      const aiSupportedExt = ['.wav', '.webm', '.mp3', '.ogg', '.m4a', '.flac', '.mp4'];
+      if (this.aiService.isAvailable() && aiSupportedExt.includes(extLower)) {
+        const aiHealthy = await this.aiService.checkHealth();
+        if (!aiHealthy) {
+          this.logStructured('warn', 'ai_health_unreachable', meetingId, {
+            hint: 'POST /health failed; pipeline may still be attempted',
           });
-        },
-      );
-      timingsMs.vad = elapsedMs(vadStartMs);
-      stageEvents[stageEvents.length - 1].ended_at_ms = Date.now();
-      stageEvents[stageEvents.length - 1].ok = !!vad?.ok;
-      body.ai_called = true;
-      if (vad?.ok && vad.vad_segments && vad.vad_segments.length > 0) {
-        body.vad_segments = vad.vad_segments;
-        body.ai_status = 'vad_ok';
+        }
+        body.ai_called = true;
+        body.ai_status = 'processing';
         const langParam = (lang ?? '').trim().toLowerCase();
         const effectiveLang = ['fr', 'en', 'ar'].includes(langParam) ? langParam : 'fr';
 
-        const useVadGatedTranscribe = Array.isArray(vad.vad_segments) && vad.vad_segments.length > 0;
-
-        stageEvents.push({ stage: 'diarize', started_at_ms: Date.now() });
-        this.meetingProgress.emit(meetingId, {
-          step: 'who_speaks',
-          message: 'Nous analysons qui parle, et à quel moment, tout au long de l’enregistrement…',
-        });
-        const diarizeStartMs = Date.now();
-        const diarize: any = await retryAsync(
-          () => (this.aiService.runDiarize as any)(wavBuffer, filename, expectedSpeakers),
-          MeetingIngestService.AI_RETRIES,
-          (attempt, error) => {
-            this.logStructured('warn', 'ai_retry', meetingId, {
-              stage: 'diarize',
-              attempt,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          },
+        const up = await this.applyWhisperxPipeline(
+          meetingId,
+          wavBuffer,
+          filename,
+          effectiveLang,
+          meetingDate,
+          expectedSpeakers,
+          body,
+          timingsMs,
+          stageEvents,
         );
-        timingsMs.diarize = elapsedMs(diarizeStartMs);
+        phase2FollowUp = up.phase2FollowUp;
+        storedAudioArtifacts = up.storedAudioArtifacts;
+        if (storedAudioArtifacts !== undefined) {
+          body.audioArtifacts = storedAudioArtifacts;
+        }
+        body.ai_status = this.deriveIngestAiStatus(body);
+      } else {
+        body.ai_called = false;
+        body.ai_skip_reason = !this.aiService.isAvailable()
+          ? 'AI_SERVICE_URL not set'
+          : `format ${ext} not supported for AI (use wav, webm, mp3, ogg, m4a)`;
+        body.ai_status = this.deriveIngestAiStatus(body);
+      }
+
+      stageEvents.push({ stage: 'db_save', started_at_ms: Date.now() });
+      this.meetingProgress.emit(meetingId, {
+        step: 'saving',
+        message: 'Nous enregistrons la réunion et le compte-rendu dans votre espace…',
+      });
+      try {
+        const dbStartMs = Date.now();
+        const createData: any = {
+          id:                          meetingId,
+          title:                       (body.title as string) ?? '',
+          file:                        filename,
+          participants:                String(body.participants ?? ''),
+          lang:                        (lang ?? 'fr'),
+          meetingDate:                 meetingDate,
+          userId:                      effectiveUserId,
+          categoryId:                  categoryId,
+          summaryModel:                effectiveSummaryModel,
+          transcript:                  (body.transcript as string | undefined),
+          detectedLanguage:            (body.detected_language as string | undefined),
+          transcriptProcessingSeconds: (body.transcript_processing_seconds as number | undefined),
+          diarizedTranscript:          (body.diarized_transcript as object | undefined),
+          diarizationSegments:         (body.diarization_segments as object | undefined),
+          summary:                     (body.summary as object | undefined),
+          structured:                  (body.structured as object | undefined),
+          aiCalled:                    (body.ai_called as boolean | undefined),
+          aiStatus:                    (body.ai_status as string | undefined),
+        };
+        const updateData: any = {
+          title:                       (body.title as string) ?? undefined,
+          file:                        filename,
+          participants:                String(body.participants ?? ''),
+          lang:                        (lang ?? 'fr'),
+          meetingDate:                 meetingDate,
+          userId:                      effectiveUserId,
+          categoryId:                  categoryId,
+          summaryModel:                effectiveSummaryModel,
+          transcript:                  (body.transcript as string | undefined),
+          detectedLanguage:            (body.detected_language as string | undefined),
+          transcriptProcessingSeconds: (body.transcript_processing_seconds as number | undefined),
+          diarizedTranscript:          (body.diarized_transcript as object | undefined),
+          diarizationSegments:         (body.diarization_segments as object | undefined),
+          summary:                     (body.summary as object | undefined),
+          structured:                  (body.structured as object | undefined),
+          aiCalled:                    (body.ai_called as boolean | undefined),
+          aiStatus:                    (body.ai_status as string | undefined),
+        };
+        if (body.speaker_info !== undefined) {
+          createData.speakerInfo = body.speaker_info as object;
+          updateData.speakerInfo = body.speaker_info as object;
+        }
+        if (storedAudioArtifacts !== undefined) {
+          createData.audioArtifacts = storedAudioArtifacts;
+          updateData.audioArtifacts = storedAudioArtifacts;
+        }
+
+        const finalAiStatus = String(body.ai_status ?? 'error');
+        createData.aiStatus = finalAiStatus;
+        updateData.aiStatus = finalAiStatus;
+        if (finalAiStatus !== 'ok' && !String(body.transcript ?? '').trim()) {
+          this.applyEmptyIaFieldsOnUpdate(updateData);
+        }
+
+        await this.prisma.meeting.upsert({
+          where: { id: meetingId },
+          create: createData,
+          update: updateData,
+        });
+        timingsMs.db = elapsedMs(dbStartMs);
+        timingsMs.total = elapsedMs(requestStartMs);
         stageEvents[stageEvents.length - 1].ended_at_ms = Date.now();
-        stageEvents[stageEvents.length - 1].ok = !!diarize?.ok;
+        stageEvents[stageEvents.length - 1].ok = true;
+        body.processing_metrics = { timings_ms: timingsMs, stages: stageEvents };
+        this.logStructured('log', 'meeting_saved', meetingId, {
+          ai_called: body.ai_called ?? false,
+          ai_status: finalAiStatus,
+          transcript_len: String(body.transcript ?? '').length,
+          timings_ms: timingsMs,
+        });
 
-        if (diarize?.ok && diarize.diarization_segments) {
-          body.diarization_segments = diarize.diarization_segments;
-        }
-        if (diarize?.ok && diarize.speaker_info) {
-          body.speaker_info = diarize.speaker_info;
-        }
-        if (diarize?.ok && diarize.overlap) {
-          body.overlap = diarize.overlap;
-          body.overlap_strategy = diarize.overlap_strategy ?? 'detected_only';
-        }
-
-        if (
-          diarize?.ok &&
-          Object.keys((diarize.speaker_info as Record<string, unknown> | undefined) ?? {}).length > 0
-        ) {
+        const ingestSucceeded = finalAiStatus === 'ok';
+        if (ingestSucceeded) {
           this.meetingProgress.emit(meetingId, {
-            step: 'match_names',
+            step: 'saved',
+            message: 'C’est terminé : votre réunion est enregistrée.',
+            done: true,
+          });
+        } else if (finalAiStatus === 'partial') {
+          this.meetingProgress.emit(meetingId, {
+            step: 'partial',
             message:
-              'Nous comparons ces voix avec les personnes que vous avez déjà identifiées lors d’enregistrements précédents…',
+              'Réunion enregistrée, mais la transcription est vide. Relancez le traitement depuis l’historique.',
+            done: true,
+          });
+        } else {
+          this.meetingProgress.emit(meetingId, {
+            step: 'error',
+            message:
+              String(body.transcript_error ?? '') ||
+              'L’analyse IA n’a pas produit de transcription. Réessayez ou relancez le traitement.',
+            done: true,
           });
         }
-        const enriched = await enrichSpeakersAfterDiarization(this.prisma, diarize);
-        if (enriched.speaker_matching) {
-          body.speaker_matching = enriched.speaker_matching;
-        }
-        if (enriched.unknown_speakers.length > 0) {
-          body.unknown_speakers = enriched.unknown_speakers;
-        }
-        if (enriched.pending_speaker_matches.length > 0) {
-          body.pending_speaker_matches = enriched.pending_speaker_matches;
-        }
-        body.participants = enriched.participants;
-        const { nameMap } = enriched;
-        const identityBySpeaker = Object.fromEntries(
-          (enriched.pending_speaker_matches ?? []).map((m) => [
-            m.speaker_id,
-            {
-              identity_confidence: m.match_percent != null ? Number((m.match_percent / 100).toFixed(4)) : null,
-              identity_mode: m.identity_mode,
-            },
-          ]),
-        ) as Record<string, { identity_confidence: number | null; identity_mode: 'auto_assign' | 'suggest' | 'needs_review' }>;
 
-        if (diarize?.ok && Array.isArray(diarize.diarization_segments) && diarize.diarization_segments.length > 0) {
-          stageEvents.push({ stage: 'audio_artifacts_phase1', started_at_ms: Date.now() });
-          const artStart = Date.now();
-          const { manifest, phase2FollowUp: p2 } = await this.exportAudioArtifactsPhase1(
-            meetingId,
-            wavBuffer,
-            filename,
-            diarize,
-          );
-          phase2FollowUp = p2;
-          timingsMs.audio_artifacts_phase1 = elapsedMs(artStart);
-          const artEv = stageEvents[stageEvents.length - 1];
-          artEv.ended_at_ms = Date.now();
-          artEv.ok = manifest != null;
-          if (manifest) {
-            storedAudioArtifacts = manifest;
-            body.audioArtifacts = storedAudioArtifacts;
-          }
+        if (ingestSucceeded) {
+          this.scheduleArtifactsPhase2Async(meetingId, filename, phase2FollowUp);
+        } else if (finalAiStatus === 'partial' && phase2FollowUp) {
+          this.scheduleArtifactsPhase2Async(meetingId, filename, phase2FollowUp);
         }
-
-        stageEvents.push({ stage: 'transcribe', started_at_ms: Date.now() });
-        this.meetingProgress.emit(meetingId, {
-          step: 'transcribe',
-          message: useVadGatedTranscribe
-            ? 'Nous écoutons l’enregistrement par parties et transcrivons tout le contenu parlé…'
-            : 'Nous écoutons l’enregistrement et transcrivons tout ce qui a été dit…',
-        });
-        const transcribeStartMs = Date.now();
-        const transcribe = await retryAsync(
-          () =>
-            this.aiService.runTranscribeWithBuffer(
-              wavBuffer,
-              filename,
-              effectiveLang,
-              useVadGatedTranscribe ? vad.vad_segments : undefined,
-            ),
-          MeetingIngestService.AI_RETRIES,
-          (attempt, error) => {
-            this.logStructured('warn', 'ai_retry', meetingId, {
-              stage: 'transcribe',
-              attempt,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          },
-        );
-        timingsMs.transcribe = elapsedMs(transcribeStartMs);
+      } catch (e: unknown) {
+        const msg = e instanceof Error ? e.message : String(e);
+        const code = (e as any)?.code ?? '';
+        const meta = (e as any)?.meta ?? {};
+        this.logger.error(`[DB] Sauvegarde échouée pour ${meetingId} — ${code} ${msg}`, (e as any)?.stack);
+        body.db_error = `${code} ${msg} ${JSON.stringify(meta)}`;
+        timingsMs.total = elapsedMs(requestStartMs);
         stageEvents[stageEvents.length - 1].ended_at_ms = Date.now();
-        stageEvents[stageEvents.length - 1].ok = !!transcribe?.ok;
-        timingsMs.transcribe_diarize = (timingsMs.diarize ?? 0) + (timingsMs.transcribe ?? 0);
-
-        if (transcribe?.ok) {
-          const sanitizedSegments = Array.isArray(transcribe.segments)
-            ? transcribe.segments.map((s) => ({ ...s, text: sanitizeAsrText(s.text ?? '') }))
-            : [];
-
-          let transcriptText = sanitizeAsrText(transcribe.full_text ?? '');
-          if (!transcriptText && sanitizedSegments.length) {
-            transcriptText = sanitizedSegments
-              .map((s) => (s.text ?? '').trim())
-              .filter((t) => t.length > 0)
-              .join(' ')
-              .trim();
-          }
-
-          body.detected_language = transcribe.detected_language;
-          body.transcript_processing_seconds = transcribe.processing_time_seconds;
-          if (transcribe.chunking?.enabled) {
-            body.transcript_chunking = transcribe.chunking;
-          }
-
-          if (transcriptText.length > 0) {
-            body.transcript = transcriptText;
-
-            if (diarize?.ok && diarize.diarization_segments && sanitizedSegments.length) {
-              const rawMerged = mergeDiarizedTranscript(
-                sanitizedSegments,
-                diarize.diarization_segments,
-              );
-              body.diarized_transcript = rawMerged.map((seg) => ({
-                ...seg,
-                speaker_id: seg.speaker,
-                speaker: nameMap[seg.speaker] ?? seg.speaker,
-                identity_confidence: identityBySpeaker[seg.speaker]?.identity_confidence ?? null,
-                identity_mode: identityBySpeaker[seg.speaker]?.identity_mode ?? 'needs_review',
-              }));
-            } else {
-              body.transcript_segments = sanitizedSegments;
-            }
-
-            const summarizeStartMs = Date.now();
-            // Summary step intentionally disabled for now to speed up pipeline.
-            // Keep previous implementation commented to restore quickly later.
-            // this.meetingProgress.emit(meetingId, {
-            //   step: 'summary',
-            //   message: 'Nous rédigeons une synthèse lisible de la réunion…',
-            // });
-            // const summarizer = await retryAsync(
-            //   () => this.aiService.runSummarize(transcriptText, effectiveLang),
-            //   MeetingIngestService.AI_RETRIES,
-            //   (attempt, error) => {
-            //     this.logStructured('warn', 'ai_retry', meetingId, {
-            //       stage: 'summarize',
-            //       attempt,
-            //       error: error instanceof Error ? error.message : String(error),
-            //     });
-            //   },
-            // );
-            stageEvents.push({ stage: 'structured', started_at_ms: Date.now() });
-            this.meetingProgress.emit(meetingId, {
-              step: 'highlights',
-              message: 'Nous repérons les points importants, les actions à suivre et les décisions…',
-            });
-            const structured = await retryAsync(
-              () => this.aiService.runStructured(transcriptText, effectiveLang),
-              MeetingIngestService.AI_RETRIES,
-              (attempt, error) => {
-                this.logStructured('warn', 'ai_retry', meetingId, {
-                  stage: 'structured',
-                  attempt,
-                  error: error instanceof Error ? error.message : String(error),
-                });
-              },
-            );
-            timingsMs.summarize_structured = elapsedMs(summarizeStartMs);
-            stageEvents[stageEvents.length - 1].ended_at_ms = Date.now();
-            stageEvents[stageEvents.length - 1].ok = !!structured?.ok;
-
-            // Previous summary mapping kept for easy re-enable with `summarizer`.
-            // const pySummaryOk = summarizer?.ok === true;
-            // const summaryModelUsed =
-            //   pySummaryOk && summarizer?.model_used ? summarizer.model_used : 'none';
-            // const summaryContext = pySummaryOk
-            //   ? (summarizer.context ?? '')
-            //   : transcriptText.slice(0, 2000) + (transcriptText.length > 2000 ? '…' : '');
-            // const summaryKeyPoints = pySummaryOk
-            //   ? (summarizer.key_points ?? [])
-            //   : ['Synthèse automatique indisponible — extrait brut du transcript ci-dessus.'];
-            const summaryModelUsed = 'disabled_temporarily';
-            const summaryContext =
-              transcriptText.slice(0, 2000) + (transcriptText.length > 2000 ? '…' : '');
-            const summaryKeyPoints = [
-              'Synthèse IA temporairement désactivée pour accélérer le pipeline.',
-            ];
-            body.summary = buildSummaryTemplate(
-              body.title as string,
-              meetingDate,
-              String(body.participants ?? ''),
-              {
-                context:    summaryContext,
-                key_points: summaryKeyPoints,
-              },
-              summaryModelUsed,
-            );
-
-            if (structured?.ok) {
-              body.structured = {
-                key_points: structured.key_points ?? [],
-                actions:    structured.actions ?? [],
-                decisions:  structured.decisions ?? [],
-              };
-            }
-          } else {
-            body.transcript_segments = sanitizedSegments;
-            body.transcript_error =
-              'Transcription vide : aucun texte exploitable pour le résumé (vérifiez la langue / le modèle Whisper).';
-          }
-        } else if (transcribe && !transcribe.ok) {
-          body.transcript_error = transcribe.error;
-        }
-      } else if (vad && !vad.ok) {
-        body.vad_error = vad.error;
-        body.ai_status = 'vad_error';
-      } else {
-        body.ai_status = 'vad_no_response';
+        stageEvents[stageEvents.length - 1].ok = false;
+        stageEvents[stageEvents.length - 1].error = msg;
+        body.processing_metrics = { timings_ms: timingsMs, stages: stageEvents };
+        this.logStructured('error', 'meeting_save_failed', meetingId, {
+          code,
+          error: msg,
+          timings_ms: timingsMs,
+        });
+        this.meetingProgress.emit(meetingId, {
+          step: 'error',
+          message: 'L’enregistrement n’a pas pu être sauvegardé. Vous pouvez réessayer.',
+          done: true,
+        });
+        await this.markMeetingStatus(meetingId, 'error');
       }
-    } else {
-      body.ai_called = false;
-      body.ai_skip_reason = !this.aiService.isAvailable()
-        ? 'AI_SERVICE_URL not set'
-        : !aiSupportedExt.includes(extLower)
-          ? `format ${ext} not supported for AI (use wav, webm, mp3, ogg, m4a)`
-          : 'no file path';
-    }
-
-    stageEvents.push({ stage: 'db_save', started_at_ms: Date.now() });
-    this.meetingProgress.emit(meetingId, {
-      step: 'saving',
-      message: 'Nous enregistrons la réunion et le compte-rendu dans votre espace…',
-    });
-    try {
-      const dbStartMs = Date.now();
-      const createData: any = {
-        id:                          meetingId,
-        title:                       (body.title as string) ?? '',
-        file:                        filename,
-        participants:                String(body.participants ?? ''),
-        lang:                        (lang ?? 'fr'),
-        meetingDate:                 meetingDate,
-        userId:                      effectiveUserId,
-        categoryId:                  categoryId,
-        summaryModel:                effectiveSummaryModel,
-        transcript:                  (body.transcript as string | undefined),
-        detectedLanguage:            (body.detected_language as string | undefined),
-        transcriptProcessingSeconds: (body.transcript_processing_seconds as number | undefined),
-        diarizedTranscript:          (body.diarized_transcript as object | undefined),
-        diarizationSegments:         (body.diarization_segments as object | undefined),
-        summary:                     (body.summary as object | undefined),
-        structured:                  (body.structured as object | undefined),
-        vadSegments:                 (body.vad_segments as object | undefined),
-        aiCalled:                    (body.ai_called as boolean | undefined),
-        aiStatus:                    (body.ai_status as string | undefined),
-      };
-      const updateData: any = {
-        title:                       (body.title as string) ?? undefined,
-        file:                        filename,
-        participants:                String(body.participants ?? ''),
-        lang:                        (lang ?? 'fr'),
-        meetingDate:                 meetingDate,
-        userId:                      effectiveUserId,
-        categoryId:                  categoryId,
-        summaryModel:                effectiveSummaryModel,
-        transcript:                  (body.transcript as string | undefined),
-        detectedLanguage:            (body.detected_language as string | undefined),
-        transcriptProcessingSeconds: (body.transcript_processing_seconds as number | undefined),
-        diarizedTranscript:          (body.diarized_transcript as object | undefined),
-        diarizationSegments:         (body.diarization_segments as object | undefined),
-        summary:                     (body.summary as object | undefined),
-        structured:                  (body.structured as object | undefined),
-        vadSegments:                 (body.vad_segments as object | undefined),
-        aiCalled:                    (body.ai_called as boolean | undefined),
-        aiStatus:                    (body.ai_status as string | undefined),
-      };
-      if (body.speaker_info !== undefined) {
-        createData.speakerInfo = body.speaker_info as object;
-        updateData.speakerInfo = body.speaker_info as object;
-      }
-      if (storedAudioArtifacts !== undefined) {
-        createData.audioArtifacts = storedAudioArtifacts;
-        updateData.audioArtifacts = storedAudioArtifacts;
-      }
-
-      await this.prisma.meeting.upsert({
-        where: { id: meetingId },
-        create: createData,
-        update: updateData,
-      });
-      timingsMs.db = elapsedMs(dbStartMs);
-      timingsMs.total = elapsedMs(requestStartMs);
-      stageEvents[stageEvents.length - 1].ended_at_ms = Date.now();
-      stageEvents[stageEvents.length - 1].ok = true;
-      body.processing_metrics = { timings_ms: timingsMs, stages: stageEvents };
-      this.logStructured('log', 'meeting_saved', meetingId, {
-        ai_called: body.ai_called ?? false,
-        ai_status: body.ai_status ?? null,
-        timings_ms: timingsMs,
-      });
-      this.meetingProgress.emit(meetingId, {
-        step: 'saved',
-        message: 'C’est terminé : votre réunion est enregistrée.',
-        done: true,
-      });
-      await this.markMeetingStatus(meetingId, 'ok');
-
-      this.scheduleArtifactsPhase2Async(meetingId, filename, phase2FollowUp);
-    } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : String(e);
-      const code = (e as any)?.code ?? '';
-      const meta = (e as any)?.meta ?? {};
-      this.logger.error(`[DB] Sauvegarde échouée pour ${meetingId} — ${code} ${msg}`, (e as any)?.stack);
-      body.db_error = `${code} ${msg} ${JSON.stringify(meta)}`;
-      timingsMs.total = elapsedMs(requestStartMs);
-      stageEvents[stageEvents.length - 1].ended_at_ms = Date.now();
-      stageEvents[stageEvents.length - 1].ok = false;
-      stageEvents[stageEvents.length - 1].error = msg;
-      body.processing_metrics = { timings_ms: timingsMs, stages: stageEvents };
-      this.logStructured('error', 'meeting_save_failed', meetingId, {
-        code,
-        error: msg,
-        timings_ms: timingsMs,
-      });
-      this.meetingProgress.emit(meetingId, {
-        step: 'error',
-        message: 'L’enregistrement n’a pas pu être sauvegardé. Vous pouvez réessayer.',
-        done: true,
-      });
-      await this.markMeetingStatus(meetingId, 'error');
-    }
       return body;
     } finally {
       // Slot is represented by aiStatus=processing and released by final status transition.

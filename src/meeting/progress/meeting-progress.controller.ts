@@ -16,6 +16,7 @@ import { ClerkAuthGuard } from '../../auth/clerk-auth.guard';
 import { Observable } from 'rxjs';
 import { map } from 'rxjs/operators';
 import { MeetingProgressService } from './meeting-progress.service';
+import type { MeetingProgressEvent } from './meeting-progress.service';
 import { MeetingProgressTokenService } from './meeting-progress-token.service';
 
 @UseGuards(ClerkAuthGuard)
@@ -30,14 +31,46 @@ export class MeetingProgressController {
   getProgressToken(
     @Req() req: Request,
     @Param('id') id: string,
+    /** Dev sans `CLERK_SECRET_KEY` : même convention que `GET /meetings`. */
+    @Query('user_id') userIdQuery?: string,
   ): { token: string } {
-    const secret = this.progressTokens.getSecret();
-    if (!secret) {
+    const streamSecret = this.progressTokens.getSecret();
+    if (!streamSecret) {
       throw new ServiceUnavailableException('PROGRESS_STREAM_SECRET manquant');
     }
-    const uid = req.authUserId;
-    if (!uid) throw new UnauthorizedException();
+
+    const clerkSecret = process.env.CLERK_SECRET_KEY?.trim();
+    let uid = (req.authUserId ?? '').trim();
+    if (clerkSecret) {
+      if (!uid) {
+        throw new UnauthorizedException();
+      }
+    } else {
+      uid = uid || (userIdQuery ?? '').trim();
+      if (!uid) {
+        throw new UnauthorizedException(
+          'user_id requis (CLERK_SECRET_KEY absent sur le backend)',
+        );
+      }
+    }
+
     return { token: this.progressTokens.sign(id, uid) };
+  }
+
+  /** GET /meeting/progress/:id/status — dernier événement (polling si SSE indisponible). */
+  @Public()
+  @Get('progress/:id/status')
+  getProgressStatus(
+    @Param('id') id: string,
+    @Query('t') token?: string,
+  ): MeetingProgressEvent {
+    this.progressTokens.verify(id, token);
+    return (
+      this.meetingProgress.getLastEvent(id) ?? {
+        step: 'waiting',
+        message: 'En attente du pipeline IA…',
+      }
+    );
   }
 
   /** GET /meeting/progress/:id — flux SSE de progression d'un traitement meeting */

@@ -1,49 +1,8 @@
 import { Injectable } from '@nestjs/common';
-import { existsSync } from 'fs';
-import { readFile } from 'fs/promises';
 import path from 'path';
+import { Agent, fetch as undiciFetch } from 'undici';
 
 const AI_SERVICE_URL = process.env.AI_SERVICE_URL ?? '';
-
-export interface VadSegment {
-  start_s: number;
-  end_s: number;
-  label: string;
-}
-
-export interface VadResponse {
-  ok: boolean;
-  vad_segments?: VadSegment[];
-  error?: string;
-}
-
-export interface TranscriptSegment {
-  start: number;
-  end: number;
-  text: string;
-}
-
-export interface TranscribeResponse {
-  ok: boolean;
-  full_text?: string;
-  segments?: TranscriptSegment[];
-  detected_language?: string;
-  processing_time_seconds?: number;
-  chunking?: {
-    enabled: boolean;
-    strategy?: string;
-    chunks_used?: number;
-  };
-  error?: string;
-}
-
-export interface SummarizeResponse {
-  ok: boolean;
-  context?: string;
-  key_points?: string[];
-  model_used?: string;
-  error?: string;
-}
 
 export interface DiarizeSegment {
   start_s: number;
@@ -58,9 +17,14 @@ export type SpeakerProfileMatchSource = 'python' | 'nest';
  * Pipeline Python ayant produit l’empreinte / la diarisation :
  * - ai_pyannote : modèle neuronal pyannote
  * - python_mfcc : MFCC + clustering (scikit-learn)
+ * - ai_whisperx_pipeline : pipeline WhisperX stable (notebook)
  * - fallback_single : repli un seul locuteur
  */
-export type SpeakerVoiceEmbeddingPipeline = 'ai_pyannote' | 'python_mfcc' | 'fallback_single';
+export type SpeakerVoiceEmbeddingPipeline =
+  | 'ai_pyannote'
+  | 'python_mfcc'
+  | 'ai_whisperx_pipeline'
+  | 'fallback_single';
 
 export interface SpeakerInfo {
   name: string | null;
@@ -87,21 +51,31 @@ export interface DiarizeResponse {
   error?: string;
 }
 
+/** Réponse POST /api/whisperx_pipeline (transcription + alignement + diarization stable). */
+export interface WhisperxPipelineSegment {
+  speaker: string;
+  start: number;
+  end: number;
+  text: string;
+}
+
+export interface WhisperxPipelineResponse {
+  ok: boolean;
+  error?: string;
+  language?: string;
+  segments?: WhisperxPipelineSegment[];
+  raw_segments?: WhisperxPipelineSegment[];
+  speaker_info?: Record<string, SpeakerInfo>;
+  metrics?: {
+    elapsed_s?: number;
+    num_segments_raw?: number;
+    num_segments_merged?: number;
+  };
+}
+
 export interface AudioArtifactsExportResponse {
   ok: boolean;
   manifest?: Record<string, unknown>;
-  error?: string;
-}
-
-export interface SpeakerProfile {
-  id: string;
-  name: string;
-  created_at?: string;
-}
-
-export interface SpeakersListResponse {
-  ok: boolean;
-  speakers?: SpeakerProfile[];
   error?: string;
 }
 
@@ -154,6 +128,15 @@ export interface MeetingChatResponse {
   error?: string;
 }
 
+type AiStage =
+  | 'health'
+  | 'diarize'
+  | 'whisperx_pipeline'
+  | 'structured'
+  | 'meeting_chat'
+  | 'speaker'
+  | 'artifacts';
+
 @Injectable()
 export class AiService {
   private static readonly HTTP_RETRIES = Number.parseInt(process.env.AI_HTTP_RETRIES ?? '2', 10) || 2;
@@ -167,30 +150,67 @@ export class AiService {
     return !!this.baseUrl;
   }
 
-  private _resolveTimeoutMs(
-    stage:
-      | 'health'
-      | 'vad'
-      | 'transcribe'
-      | 'diarize'
-      | 'summarize'
-      | 'structured'
-      | 'meeting_chat'
-      | 'speaker'
-      | 'artifacts',
-  ): number {
-    const byStage: Record<string, number> = {
+  /** GET /health — vérifie que le service Python répond avant un ingest long. */
+  async checkHealth(): Promise<boolean> {
+    if (!this.baseUrl) return false;
+    const url = `${this.baseUrl}/health`;
+    try {
+      const res = await this._requestJson<{ status?: string }>(
+        url,
+        { method: 'GET' },
+        'health',
+        0,
+      );
+      return res?.status === 'ok';
+    } catch (e) {
+      console.log('[AI] health check failed:', e instanceof Error ? e.message : e);
+      return false;
+    }
+  }
+
+  private _resolveTimeoutMs(stage: AiStage): number {
+    const byStage: Record<AiStage, number> = {
       health: Number.parseInt(process.env.AI_TIMEOUT_HEALTH_MS ?? '4000', 10) || 4000,
-      vad: Number.parseInt(process.env.AI_TIMEOUT_VAD_MS ?? '60000', 10) || 60000,
-      transcribe: Number.parseInt(process.env.AI_TIMEOUT_TRANSCRIBE_MS ?? '420000', 10) || 420000,
       diarize: Number.parseInt(process.env.AI_TIMEOUT_DIARIZE_MS ?? '240000', 10) || 240000,
-      summarize: Number.parseInt(process.env.AI_TIMEOUT_SUMMARIZE_MS ?? '120000', 10) || 120000,
+      whisperx_pipeline:
+        Number.parseInt(process.env.AI_TIMEOUT_WHISPERX_PIPELINE_MS ?? '1200000', 10) || 1200000,
       structured: Number.parseInt(process.env.AI_TIMEOUT_STRUCTURED_MS ?? '120000', 10) || 120000,
       meeting_chat: Number.parseInt(process.env.AI_TIMEOUT_MEETING_CHAT_MS ?? '90000', 10) || 90000,
       speaker: Number.parseInt(process.env.AI_TIMEOUT_SPEAKER_MS ?? '45000', 10) || 45000,
-      artifacts: Number.parseInt(process.env.AI_TIMEOUT_ARTIFACTS_MS ?? '600000', 10) || 600000,
+      artifacts: Number.parseInt(process.env.AI_TIMEOUT_ARTIFACTS_MS ?? '1200000', 10) || 1200000,
     };
     return byStage[stage];
+  }
+
+  /** Node fetch (undici) defaults bodyTimeout to 300s — too short for WhisperX on CPU. */
+  private _resolveHttpRetries(stage: AiStage): number {
+    const longStages: AiStage[] = ['whisperx_pipeline', 'artifacts'];
+    if (longStages.includes(stage)) {
+      const raw = process.env.AI_HTTP_RETRIES_LONG ?? process.env.AI_HTTP_RETRIES_WHISPERX ?? '0';
+      const parsed = Number.parseInt(raw, 10);
+      return Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
+    }
+    return AiService.HTTP_RETRIES;
+  }
+
+  private async _fetchWithStageTimeout(
+    url: string,
+    init: RequestInit,
+    timeoutMs: number,
+  ): Promise<Response> {
+    const dispatcher = new Agent({
+      connect: { timeout: Math.min(60_000, timeoutMs) },
+      headersTimeout: timeoutMs,
+      bodyTimeout: timeoutMs,
+    });
+    try {
+      return (await undiciFetch(url, {
+        ...(init as Record<string, unknown>),
+        dispatcher,
+      } as Parameters<typeof undiciFetch>[1])) as unknown as Response;
+    } finally {
+      await dispatcher.close();
+    }
   }
 
   private async _sleep(ms: number): Promise<void> {
@@ -200,25 +220,21 @@ export class AiService {
   private async _requestJson<T>(
     url: string,
     init: RequestInit,
-    stage:
-      | 'health'
-      | 'vad'
-      | 'transcribe'
-      | 'diarize'
-      | 'summarize'
-      | 'structured'
-      | 'meeting_chat'
-      | 'speaker'
-      | 'artifacts',
-    retries: number = AiService.HTTP_RETRIES,
+    stage: AiStage,
+    retries?: number,
   ): Promise<T> {
     let lastError: unknown;
     const timeoutMs = this._resolveTimeoutMs(stage);
-    for (let attempt = 0; attempt <= retries; attempt++) {
+    const maxRetries = retries ?? this._resolveHttpRetries(stage);
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(`timeout:${stage}:${timeoutMs}ms`), timeoutMs);
       try {
-        const res = await fetch(url, { ...init, signal: controller.signal });
+        const res = await this._fetchWithStageTimeout(
+          url,
+          { ...init, signal: controller.signal },
+          timeoutMs,
+        );
         if (!res.ok) {
           const text = await res.text();
           throw new Error(`[AI ${stage}] HTTP ${res.status} ${text || res.statusText}`);
@@ -226,11 +242,16 @@ export class AiService {
         return (await res.json()) as T;
       } catch (error) {
         lastError = error;
-        if (attempt < retries) {
+        const msg = error instanceof Error ? error.message : String(error);
+        const isTimeout =
+          msg.includes('timeout') || msg.includes('aborted') || msg.includes('AbortError');
+        if (attempt < maxRetries && !isTimeout) {
           const jitter = Math.floor(Math.random() * 150);
           const backoffMs = AiService.HTTP_BACKOFF_BASE_MS * Math.pow(2, attempt) + jitter;
-          console.log(`[AI] retry ${stage} attempt=${attempt + 1}/${retries} backoff=${backoffMs}ms`);
+          console.log(`[AI] retry ${stage} attempt=${attempt + 1}/${maxRetries} backoff=${backoffMs}ms`);
           await this._sleep(backoffMs);
+        } else if (attempt < maxRetries && isTimeout) {
+          console.log(`[AI] skip retry ${stage} after timeout (${timeoutMs}ms)`);
         }
       } finally {
         clearTimeout(timeout);
@@ -239,7 +260,7 @@ export class AiService {
     throw lastError instanceof Error ? lastError : new Error(String(lastError));
   }
 
-  /** Extensions audio pour lesquelles le service Python peut faire VAD/transcribe (conversion en WAV côté Python si besoin). */
+  /** Extensions audio pour lesquelles le service Python peut transcrire / diariser. */
   private static readonly AI_SUPPORTED_EXT = ['.wav', '.webm', '.mp3', '.ogg', '.m4a', '.flac', '.mp4'];
 
   static isAudioSupportedForAi(filename: string): boolean {
@@ -247,70 +268,6 @@ export class AiService {
     return this.AI_SUPPORTED_EXT.includes(ext);
   }
 
-  /**
-   * Appelle le VAD Python avec le buffer audio. Python convertit en WAV si le fichier n'est pas déjà WAV.
-   */
-  async runVadWithBuffer(buffer: Buffer, filename: string): Promise<VadResponse | null> {
-    if (!this.baseUrl) {
-      console.log('[AI] Python non appelé: AI_SERVICE_URL non défini');
-      return null;
-    }
-    if (!AiService.isAudioSupportedForAi(filename)) {
-      console.log('[AI] Python non appelé: format non supporté (filename=', filename, ')');
-      return null;
-    }
-
-    const url = `${this.baseUrl}/vad`;
-    console.log('[AI] Appel Python VAD:', url, 'fichier:', filename, 'taille:', buffer.length);
-    try {
-      // Test de connectivité d’abord (diagnostic)
-      const healthUrl = `${this.baseUrl}/health`;
-      try {
-        const health = await this._requestJson<{ status?: string }>(
-          healthUrl,
-          { method: 'GET' },
-          'health',
-          0,
-        );
-        if (health?.status) console.log('[AI] Health OK – Python joignable');
-      } catch (he: unknown) {
-        const heMsg = he instanceof Error ? he.message : String(he);
-        const heCode = he instanceof Error && (he as NodeJS.ErrnoException).code;
-        console.log('[AI] Health check échoué:', heMsg, heCode ?? '', '– vérifiez que le service Python tourne sur', this.baseUrl);
-      }
-
-      const form = new FormData();
-      const mime = this._mimeFromExt(path.extname(filename));
-      form.append('audio', new Blob([new Uint8Array(buffer)], { type: mime }), filename);
-
-      const json = await this._requestJson<VadResponse>(
-        url,
-        {
-          method: 'POST',
-          body: form,
-        },
-        'vad',
-      );
-      if (json.ok) {
-        console.log('[AI] Python VAD OK – segments:', json.vad_segments?.length ?? 0);
-      } else {
-        console.log('[AI] Python VAD échec (ok=false) –', json.error ?? 'pas de message');
-      }
-      return json;
-    } catch (e) {
-      const err = e instanceof Error ? e.message : String(e);
-      const code = e instanceof Error && (e as NodeJS.ErrnoException).code;
-      const cause = e instanceof Error && (e as Error & { cause?: unknown }).cause;
-      const causeStr = cause instanceof Error ? cause.message : cause != null ? String(cause) : '';
-      console.log('[AI] Python VAD exception:', err, code ?? '', causeStr ? `cause: ${causeStr}` : '', '– URL:', url);
-      return { ok: false, error: code ? `${err} (${code})` : err };
-    }
-  }
-
-  /**
-   * Appelle la transcription Whisper Python (POST /transcribe).
-   * À utiliser après VAD pour les enregistrements WAV.
-   */
   private _mimeFromExt(ext: string): string {
     const e = ext.toLowerCase();
     if (e === '.wav') return 'audio/wav';
@@ -322,70 +279,89 @@ export class AiService {
     return 'application/octet-stream';
   }
 
-  async runTranscribeWithBuffer(
+  /**
+   * Pipeline WhisperX stable du notebook (POST /api/whisperx_pipeline) :
+   * ASR + alignement + diarization pyannote + reconstruction word-level.
+   */
+  async runWhisperxPipeline(
     buffer: Buffer,
     filename: string,
     lang?: string,
-    vadSegments?: VadSegment[],
-  ): Promise<TranscribeResponse | null> {
+    opts?: { minSpeakers?: number; maxSpeakers?: number },
+  ): Promise<WhisperxPipelineResponse | null> {
     if (!this.baseUrl) return null;
     if (!AiService.isAudioSupportedForAi(filename)) return null;
-    const url = new URL(`${this.baseUrl}/transcribe`);
-    if (lang && ['fr', 'en', 'ar'].includes(lang)) url.searchParams.set('lang', lang);
-    console.log('[AI] Appel Python Transcribe:', url.toString(), 'fichier:', filename);
+    const url = `${this.baseUrl}/api/whisperx_pipeline`;
+    console.log('[AI] Appel Python whisperx_pipeline:', url, 'fichier:', filename);
     try {
       const form = new FormData();
       const mime = this._mimeFromExt(path.extname(filename));
       form.append('audio', new Blob([new Uint8Array(buffer)], { type: mime }), filename);
-      if (vadSegments && vadSegments.length > 0) {
-        form.append('vad_segments_json', JSON.stringify(vadSegments));
+      if (lang && ['fr', 'en', 'ar'].includes(lang)) form.append('language', lang);
+      if (Number.isFinite(opts?.minSpeakers) && (opts!.minSpeakers as number) >= 1) {
+        form.append('min_speakers', String(opts!.minSpeakers));
       }
-      const json = await this._requestJson<TranscribeResponse>(
-        url.toString(),
+      if (Number.isFinite(opts?.maxSpeakers) && (opts!.maxSpeakers as number) >= 1) {
+        form.append('max_speakers', String(opts!.maxSpeakers));
+      }
+      const json = await this._requestJson<WhisperxPipelineResponse>(
+        url,
         { method: 'POST', body: form },
-        'transcribe',
+        'whisperx_pipeline',
       );
       if (json.ok) {
-        console.log('[AI] Python Transcribe OK – lang:', json.detected_language, 'segments:', json.segments?.length ?? 0);
+        console.log(
+          '[AI] Python whisperx_pipeline OK – language:',
+          json.language,
+          'segments:',
+          json.segments?.length ?? 0,
+        );
       }
       return json;
     } catch (e) {
       const err = e instanceof Error ? e.message : String(e);
       const code = e instanceof Error && (e as NodeJS.ErrnoException).code;
-      console.log('[AI] Python Transcribe exception:', err, code ?? '');
+      console.log('[AI] Python whisperx_pipeline exception:', err, code ?? '');
       return { ok: false, error: code ? `${err} (${code})` : err };
     }
   }
 
   /**
-   * Appelle la synthèse Python (POST /summarize) : contexte et points clés, pas le transcript intégral.
+   * Diarisation MFCC Python (POST /api/diarize). Utilisée parallèlement au pipeline WhisperX
+   * pour récupérer les embeddings nécessaires au matching profils Prisma.
    */
-  async runSummarize(transcript: string, lang: string = 'fr'): Promise<SummarizeResponse | null> {
-    if (!this.baseUrl || !transcript?.trim()) return null;
-    const url = `${this.baseUrl}/summarize`;
-    console.log('[AI] Appel Python Summarize:', url);
+  async runDiarize(
+    buffer: Buffer,
+    filename: string,
+    expectedSpeakers?: number,
+  ): Promise<DiarizeResponse | null> {
+    if (!this.baseUrl) return null;
+    if (!AiService.isAudioSupportedForAi(filename)) return null;
+    const url = `${this.baseUrl}/api/diarize`;
+    console.log('[AI] Appel Python Diarize:', url, 'fichier:', filename);
     try {
-      const json = await this._requestJson<SummarizeResponse>(
+      const form = new FormData();
+      const mime = this._mimeFromExt(path.extname(filename));
+      form.append('audio', new Blob([new Uint8Array(buffer)], { type: mime }), filename);
+      if (Number.isFinite(expectedSpeakers) && (expectedSpeakers as number) >= 2) {
+        form.append('expected_speakers', String(Math.min(8, Number(expectedSpeakers))));
+      }
+      const json = await this._requestJson<DiarizeResponse>(
         url,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ transcript: transcript.trim(), lang: lang || 'fr' }),
-        },
-        'summarize',
+        { method: 'POST', body: form },
+        'diarize',
       );
-      if (json.ok) console.log('[AI] Python Summarize OK, context length:', json.context?.length ?? 0, '| key_points:', json.key_points?.length ?? 0);
+      if (json.ok) {
+        console.log('[AI] Python Diarize OK – segments:', json.diarization_segments?.length ?? 0);
+      }
       return json;
     } catch (e) {
       const err = e instanceof Error ? e.message : String(e);
-      console.log('[AI] Python Summarize exception:', err);
+      console.log('[AI] Python Diarize exception:', err);
       return { ok: false, error: err };
     }
   }
 
-  /**
-   * Appelle la diarisation Python (POST /diarize) : qui parle quand.
-   */
   /**
    * Phase 1 (+ optional Phase 2) audio artifacts: per-speaker clips and manifest on disk.
    * POST /api/audio-artifacts/export
@@ -462,39 +438,6 @@ export class AiService {
     }
   }
 
-  async runDiarize(
-    buffer: Buffer,
-    filename: string,
-    expectedSpeakers?: number,
-  ): Promise<DiarizeResponse | null> {
-    if (!this.baseUrl) return null;
-    if (!AiService.isAudioSupportedForAi(filename)) return null;
-    // `/api/diarize` renvoie diarization_segments + speaker_info (embeddings + match profils Python)
-    const url = `${this.baseUrl}/api/diarize`;
-    console.log('[AI] Appel Python Diarize:', url, 'fichier:', filename);
-    try {
-      const form = new FormData();
-      const mime = this._mimeFromExt(path.extname(filename));
-      form.append('audio', new Blob([new Uint8Array(buffer)], { type: mime }), filename);
-      if (Number.isFinite(expectedSpeakers) && (expectedSpeakers as number) >= 2) {
-        form.append('expected_speakers', String(Math.min(8, Number(expectedSpeakers))));
-      }
-      const json = await this._requestJson<DiarizeResponse>(
-        url,
-        { method: 'POST', body: form },
-        'diarize',
-      );
-      if (json.ok) {
-        console.log('[AI] Python Diarize OK – segments:', json.diarization_segments?.length ?? 0);
-      }
-      return json;
-    } catch (e) {
-      const err = e instanceof Error ? e.message : String(e);
-      console.log('[AI] Python Diarize exception:', err);
-      return { ok: false, error: err };
-    }
-  }
-
   /**
    * Appelle l'extraction structurée Python (POST /structured) : points clés, actions, décisions.
    */
@@ -561,21 +504,6 @@ export class AiService {
     }
   }
 
-  /** Liste tous les profils vocaux enregistrés. */
-  async getSpeakers(): Promise<SpeakersListResponse | null> {
-    if (!this.baseUrl) return null;
-    try {
-      return await this._requestJson<SpeakersListResponse>(
-        `${this.baseUrl}/api/speakers`,
-        { method: 'GET' },
-        'speaker',
-      );
-    } catch (e) {
-      console.log('[AI] getSpeakers exception:', e instanceof Error ? e.message : String(e));
-      return null;
-    }
-  }
-
   /** Enregistre un profil vocal (nom + embedding MFCC). */
   async registerSpeaker(
     name: string,
@@ -597,21 +525,6 @@ export class AiService {
       );
     } catch (e) {
       console.log('[AI] registerSpeaker exception:', e instanceof Error ? e.message : String(e));
-      return null;
-    }
-  }
-
-  /** Supprime un profil vocal. */
-  async deleteSpeaker(profileId: string): Promise<{ ok: boolean } | null> {
-    if (!this.baseUrl) return null;
-    try {
-      return await this._requestJson<{ ok: boolean }>(
-        `${this.baseUrl}/api/speakers/${profileId}`,
-        { method: 'DELETE' },
-        'speaker',
-      );
-    } catch (e) {
-      console.log('[AI] deleteSpeaker exception:', e instanceof Error ? e.message : String(e));
       return null;
     }
   }
@@ -666,18 +579,5 @@ export class AiService {
       console.log('[AI] enrollSpeaker exception:', e instanceof Error ? e.message : String(e));
       return null;
     }
-  }
-
-  /** @deprecated Préférer runVadWithBuffer pour éviter lecture disque. */
-  async runVad(filePath: string): Promise<VadResponse | null> {
-    if (!this.baseUrl) return null;
-    const ext = path.extname(filePath).toLowerCase();
-    if (ext !== '.wav') return null;
-    if (!existsSync(filePath)) {
-      console.log('[AI] Fichier introuvable', filePath);
-      return null;
-    }
-    const fileBuffer = await readFile(filePath);
-    return this.runVadWithBuffer(fileBuffer, path.basename(filePath));
   }
 }

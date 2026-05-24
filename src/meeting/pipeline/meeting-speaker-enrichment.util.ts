@@ -112,3 +112,38 @@ export async function enrichSpeakersAfterDiarization(
     speaker_matching: speakerMatching,
   };
 }
+
+/** Lists for GET /meeting/:id from stored `speakerInfo` (no Prisma round-trip). */
+export function buildSpeakerListsFromSpeakerInfo(
+  speakerInfo: Record<string, SpeakerInfo> | null | undefined,
+): Pick<EnrichedSpeakersForPipeline, 'unknown_speakers' | 'pending_speaker_matches'> {
+  const info = speakerInfo && typeof speakerInfo === 'object' ? speakerInfo : {};
+  const unknown_speakers: EnrichedSpeakersForPipeline['unknown_speakers'] = [];
+  const pending_speaker_matches: EnrichedSpeakersForPipeline['pending_speaker_matches'] = [];
+  for (const [spkId, spk] of Object.entries(info)) {
+    const vPipe = spk.voice_embedding_pipeline ?? null;
+    const vTier = voiceTierFromPipeline(vPipe);
+    if (spk.name) {
+      pending_speaker_matches.push({
+        speaker_id: spkId,
+        suggested_name: spk.name,
+        profile_id: spk.profile_id ?? null,
+        match_percent: confidenceToPercent(spk.confidence),
+        embedding: Array.isArray(spk.embedding) ? spk.embedding : [],
+        profile_match_source: namedProfileMatchLayer(spk),
+        voice_embedding_pipeline: vPipe,
+        voice_tier: vTier,
+        identity_mode: toIdentityMode(spk.confidence),
+      });
+    } else if (Array.isArray(spk.embedding) && spk.embedding.length > 0) {
+      unknown_speakers.push({
+        speaker_id: spkId,
+        embedding: spk.embedding,
+        voice_embedding_pipeline: vPipe,
+        voice_tier: vTier,
+        profile_match_source: null,
+      });
+    }
+  }
+  return { unknown_speakers, pending_speaker_matches };
+}

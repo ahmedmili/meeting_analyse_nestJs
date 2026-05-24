@@ -24,11 +24,11 @@ import { basename, join } from 'path';
 import { memoryStorage } from 'multer';
 import { AiService } from '../../ai/ai.service';
 import { PrismaService } from '../../prisma/prisma.service';
-import { mergeDiarizedTranscript } from './diarize-transcript-merge.util';
-import { buildMeetingChatContextBlock, buildSummaryTemplate, maxVadEndSeconds } from './meeting-pipeline-helpers.util';
+import { buildMeetingChatContextBlock } from './meeting-pipeline-helpers.util';
 import { MeetingIngestService } from './meeting-ingest.service';
-import { enrichSpeakersAfterDiarization } from './meeting-speaker-enrichment.util';
+import { buildSpeakerListsFromSpeakerInfo } from './meeting-speaker-enrichment.util';
 import { assertMeetingVisibleToRequester, MEETING_STORAGE_DIR } from '../shared';
+import type { SpeakerInfo } from '../../ai/ai.service';
 import { MeetingProgressService } from '../progress/meeting-progress.service';
 import { CreateMeetingDto, MeetingChatDto } from './dto/meeting.dto';
 
@@ -78,6 +78,12 @@ export class MeetingController {
       speaker_id: seg?.speaker_id ?? seg?.speaker,
     }));
 
+    const speakerInfoRaw = (meeting?.speakerInfo ?? meeting?.speaker_info) as
+      | Record<string, SpeakerInfo>
+      | null
+      | undefined;
+    const speakerLists = buildSpeakerListsFromSpeakerInfo(speakerInfoRaw);
+
     return {
       id: meeting?.id,
       title: meeting?.title,
@@ -100,6 +106,8 @@ export class MeetingController {
       structured: meeting?.structured ?? null,
       aiStatus: meeting?.aiStatus,
       createdAt: meeting?.createdAt,
+      unknownSpeakers: speakerLists.unknown_speakers,
+      pendingSpeakerMatches: speakerLists.pending_speaker_matches,
     };
   }
 
@@ -174,144 +182,37 @@ export class MeetingController {
         message: 'Fichier existant chargé. Relance du pipeline IA…',
       });
 
-      this.meetingProgress.emit(id, {
-        step: 'vad',
-        message: "Nous vérifions d'abord où la voix est présente dans l'audio…",
-      });
-      const vad = await this.aiService.runVadWithBuffer(wavBuffer, filename);
-      if (!vad) {
-        throw new ServiceUnavailableException('Service IA indisponible pendant VAD');
-      }
-      if (!vad.ok) {
-        throw new BadGatewayException(vad.error || 'Échec VAD côté service IA');
-      }
-      if (!vad.vad_segments?.length) {
-        throw new BadRequestException('Aucune parole détectée (VAD vide)');
-      }
-      body['vad_segments'] = vad.vad_segments;
-
-      this.meetingProgress.emit(id, {
-        step: 'diarize',
-        message: 'Nous analysons qui parle et à quel moment…',
-      });
-      const diarize = await this.aiService.runDiarize(wavBuffer, filename);
-      if (diarize?.ok && diarize.diarization_segments) {
-        body['diarization_segments'] = diarize.diarization_segments;
-      }
-      if (diarize?.ok && diarize.speaker_info) {
-        body['speaker_info'] = diarize.speaker_info;
-      }
-      if (diarize?.ok && diarize.overlap) {
-        body['overlap'] = diarize.overlap;
-        body['overlap_strategy'] = diarize.overlap_strategy ?? 'detected_only';
-      }
-
-      this.meetingProgress.emit(id, {
-        step: 'match_names',
-        message: 'Nous rapprochons les voix des profils déjà connus…',
-      });
-      const enriched = await enrichSpeakersAfterDiarization(this.prisma, diarize);
-      const { nameMap } = enriched;
-      const identityBySpeaker = Object.fromEntries(
-        (enriched.pending_speaker_matches ?? []).map((m) => [
-          m.speaker_id,
-          {
-            identity_confidence: m.match_percent != null ? Number((m.match_percent / 100).toFixed(4)) : null,
-            identity_mode: m.identity_mode,
-          },
-        ]),
-      ) as Record<string, { identity_confidence: number | null; identity_mode: 'auto_assign' | 'suggest' | 'needs_review' }>;
-      const participantsFromEnrichment = (enriched.participants ?? '').trim();
-      const participantsForSummary =
-        participantsFromEnrichment || (meeting.participants ?? '') || '';
-
-      let reprocessAudioArtifacts: object | undefined;
-      let reprocessPhase2FollowUp: { segments: unknown[]; overlapNeedsBranch: boolean } | undefined;
-      if (diarize?.ok && this.aiService.isAvailable()) {
-        this.meetingProgress.emit(id, {
-          step: 'audio_artifacts',
-          message: 'Nous exportons les extraits audio par locuteur…',
-        });
-        const art = await this.meetingIngest.exportAudioArtifactsPhase1(id, wavBuffer, filename, diarize);
-        reprocessAudioArtifacts = art.manifest;
-        reprocessPhase2FollowUp = art.phase2FollowUp;
-        if (art.manifest) {
-          body['audioArtifacts'] = art.manifest;
-        }
-      }
-
-      this.meetingProgress.emit(id, {
-        step: 'transcribe',
-        message: "Nous retranscrivons l'audio avec les paramètres mis à jour…",
-      });
-      const useVadGatedTranscribe = Array.isArray(vad.vad_segments) && vad.vad_segments.length > 0;
-      const transcribe = await this.aiService.runTranscribeWithBuffer(
+      body['title'] = meeting.title ?? 'Réunion';
+      const timingsMs: Record<string, number> = {};
+      const stageEvents: Array<{
+        stage: string;
+        started_at_ms: number;
+        ended_at_ms?: number;
+        ok?: boolean;
+        error?: string;
+      }> = [];
+      const up = await this.meetingIngest.applyWhisperxPipeline(
+        id,
         wavBuffer,
         filename,
         effectiveLang,
-        useVadGatedTranscribe ? vad.vad_segments : undefined,
-      );
-      if (!transcribe) {
-        throw new ServiceUnavailableException('Service IA indisponible pendant transcription');
-      }
-      if (!transcribe.ok) {
-        throw new BadGatewayException(transcribe.error || 'Échec transcription côté service IA');
-      }
-
-      const transcriptText =
-        (transcribe.full_text ?? '').trim() ||
-        (transcribe.segments ?? [])
-          .map((s) => (s.text ?? '').trim())
-          .filter(Boolean)
-          .join(' ')
-          .trim();
-      if (!transcriptText) throw new BadRequestException('Transcript vide après reprocess');
-
-      body['transcript'] = transcriptText;
-      body['detected_language'] = transcribe.detected_language;
-      body['transcript_processing_seconds'] = transcribe.processing_time_seconds;
-
-      if (diarize?.ok && diarize.diarization_segments && transcribe.segments) {
-        body['diarized_transcript'] = mergeDiarizedTranscript(
-          transcribe.segments,
-          diarize.diarization_segments,
-        ).map((seg) => ({
-          ...seg,
-          speaker_id: seg.speaker,
-          speaker: nameMap[seg.speaker] ?? seg.speaker,
-          identity_confidence: identityBySpeaker[seg.speaker]?.identity_confidence ?? null,
-          identity_mode: identityBySpeaker[seg.speaker]?.identity_mode ?? 'needs_review',
-        }));
-      }
-
-      this.meetingProgress.emit(id, {
-        step: 'summary',
-        message: 'Nous mettons à jour le résumé et les points clés…',
-      });
-      // Summary call intentionally disabled for now to reduce reprocess latency.
-      // Keep code commented to restore quickly later:
-      // const summarize = await this.aiService.runSummarize(transcriptText, effectiveLang);
-      const structured = await this.aiService.runStructured(transcriptText, effectiveLang);
-      body['summary'] = buildSummaryTemplate(
-        meeting.title ?? 'Réunion',
         meeting.meetingDate ?? '',
-        participantsForSummary,
-        {
-          // context: summarize?.context ?? transcriptText.slice(0, 2000),
-          // key_points: summarize?.key_points ?? [],
-          context: transcriptText.slice(0, 2000),
-          key_points: ['Synthèse IA temporairement désactivée pour accélérer le pipeline.'],
-        },
-        // summarize?.model_used ?? 'default',
-        'disabled_temporarily',
+        undefined,
+        body,
+        timingsMs,
+        stageEvents,
       );
-      body['structured'] = structured?.ok
-        ? {
-            key_points: structured.key_points ?? [],
-            actions: structured.actions ?? [],
-            decisions: structured.decisions ?? [],
-          }
-        : { key_points: [], actions: [], decisions: [] };
+      const reprocessAudioArtifacts = up.storedAudioArtifacts;
+      const reprocessPhase2FollowUp = up.phase2FollowUp;
+
+      const participantsForSummary =
+        String(body['participants'] ?? '').trim() || String(meeting.participants ?? '').trim();
+      const transcriptText = String(body['transcript'] ?? '').trim();
+      if (!transcriptText) {
+        throw new BadGatewayException(
+          String(body['transcript_error'] ?? '') || 'Échec pipeline WhisperX (transcript vide)',
+        );
+      }
       body['ai_status'] = 'reprocess_ok';
 
       this.meetingProgress.emit(id, {
@@ -327,11 +228,9 @@ export class MeetingController {
         diarizationSegments: body['diarization_segments'] as object | undefined,
         summary: body['summary'] as object | undefined,
         structured: body['structured'] as object | undefined,
-        vadSegments: body['vad_segments'] as object | undefined,
         aiCalled: true,
         aiStatus: 'reprocess_ok',
       };
-      // New DB column, available after Prisma migration + generate.
       if (body['speaker_info'] !== undefined) {
         updateData.speakerInfo = body['speaker_info'] as object;
       }

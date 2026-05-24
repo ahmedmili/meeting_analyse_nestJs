@@ -59,7 +59,7 @@ Copier `.env.example` en `.env` et ajuster si besoin :
 - `FRONTEND_ORIGIN` : origine CORS du frontend Angular (**doit** être l’URL exacte du navigateur, ex. `http://localhost:3000` si le SPA tourne sur le port 3000). Par défaut `http://localhost:4200`. Le backend autorise aussi explicitement `http://localhost:4200` et `http://localhost:3000` pour le développement local.
 - `CLERK_SECRET_KEY` : si défini, les routes protégées exigent `Authorization: Bearer <jeton de session Clerk>` ; doit être **le même projet Clerk** que la clé publishable du frontend (`pk_…`).
 - `STORAGE_DIR` : dossier de stockage des fichiers (défaut `storage`)
-- `AI_SERVICE_URL` : URL du microservice Python (ex. `http://127.0.0.1:8000`). Si défini, les fichiers WAV envoyés en POST `/meeting` sont envoyés au service Python (POST `/vad`, même format multipart que Postman) ; la réponse inclut `vad_segments` en cas de succès, ou `ai_status: "vad_error"` et `vad_error` en cas d’échec (ex. service Python non démarré).
+- `AI_SERVICE_URL` : URL du microservice Python (ex. `http://127.0.0.1:8000`). Si défini, POST `/meeting` lance le **pipeline WhisperX** (`POST /api/whisperx_pipeline`) en parallèle avec **MFCC diarize** (`POST /api/diarize`) pour les embeddings de matching, puis `POST /structured`. En cas d’échec : `ai_status` / `transcript_error`. Voir `AI_TIMEOUT_WHISPERX_PIPELINE_MS` dans `.env.example`.
 - `PROGRESS_STREAM_SECRET` : secret pour signer les jetons du flux SSE (`/meeting/progress/:id?t=...`). Si vide, le backend utilise `CLERK_SECRET_KEY` lorsque défini. Voir aussi `REQUIRE_PROGRESS_STREAM_TOKEN` dans `.env.example`.
 
 ### Progression (SSE) et erreurs 401
@@ -81,35 +81,32 @@ Pour vérifier que l’app est correcte : DevTools → **Network** : la requête
 
 - `POST /meeting` émet des logs structurés JSON (une ligne par événement) avec `meeting_id`.
 - La réponse inclut `processing_metrics.timings_ms` avec les durées (ms) des étapes:
-  - `vad`
-  - `transcribe_diarize`
+  - `whisperx_pipeline` (alias `transcribe_diarize`)
+  - `audio_artifacts_phase1` (optionnel)
   - `summarize_structured`
   - `db`
   - `total`
 
 ## Retry automatique (minimal)
 
-- Sur `POST /meeting`, le backend effectue automatiquement **1 retry** sur les appels IA critiques:
-  - `vad`
-  - `transcribe`
-  - `diarize`
-  - `summarize`
+- Sur `POST /meeting`, le backend effectue des retries sur les appels IA critiques:
+  - `whisperx_pipeline`
+  - `diarize` (MFCC, embeddings)
   - `structured`
 
 ## Architecture n-tier (backend + microservice Python)
 
-1. Démarrer l’**application Python** (`meeting/python_app/`) avec un venv :
+1. Démarrer l’**application Python** (`meeting_analyse_python/`) avec un venv :
    ```bash
-   cd meeting/python_app
+   cd meeting_analyse_python
    python -m venv .venv
    .venv\Scripts\activate    # Windows
    pip install -r requirements.txt
    python run.py
-   # ou : uvicorn api.main:app --host 127.0.0.1 --port 8000
    ```
-   (Écoute par défaut sur http://127.0.0.1:8000.)
+   Python requiert `HUGGINGFACE_TOKEN` (pyannote) et **FFmpeg** dans le PATH. Écoute par défaut sur http://127.0.0.1:8000.
 2. Définir `AI_SERVICE_URL=http://127.0.0.1:8000` dans le `.env` du backend.
-3. Le backend envoie le WAV au service Python (POST `/vad`, puis POST `/transcribe` si VAD OK), construit un résumé (template) à partir du transcript, et renvoie dans la réponse de POST `/meeting` : `vad_segments`, `transcript`, `transcript_segments`, `detected_language`, `summary`. Le service Python doit être lancé **avant** d’envoyer une réunion depuis l’app.
+3. POST `/meeting` : WhisperX + diarize MFCC → transcript diarisé, `structured`, matching locuteurs. POST `/meeting/:id/reprocess` relance le même pipeline.
 
 ## Utilisation avec le frontend
 

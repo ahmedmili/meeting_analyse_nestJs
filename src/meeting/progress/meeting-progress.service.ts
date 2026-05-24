@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { Observable, Subject } from 'rxjs';
+import { Observable, Subject, concat, of } from 'rxjs';
 
 export interface MeetingProgressEvent {
   step: string;
@@ -10,13 +10,25 @@ export interface MeetingProgressEvent {
 @Injectable()
 export class MeetingProgressService {
   private readonly streams = new Map<string, Subject<MeetingProgressEvent>>();
+  private readonly lastEvents = new Map<string, MeetingProgressEvent>();
 
   stream(meetingId: string): Observable<MeetingProgressEvent> {
-    return this.getOrCreate(meetingId).asObservable();
+    const subject = this.getOrCreate(meetingId);
+    const last = this.lastEvents.get(meetingId);
+    if (last) {
+      return concat(of({ ...last }), subject.asObservable());
+    }
+    return subject.asObservable();
+  }
+
+  getLastEvent(meetingId: string): MeetingProgressEvent | null {
+    const last = this.lastEvents.get(meetingId);
+    return last ? { ...last } : null;
   }
 
   emit(meetingId: string, event: MeetingProgressEvent): void {
-    this.getOrCreate(meetingId).next(event);
+    this.lastEvents.set(meetingId, { ...event });
+    this.getOrCreate(meetingId).next({ ...event });
     if (event.done) {
       this.complete(meetingId);
     }
@@ -31,7 +43,7 @@ export class MeetingProgressService {
 
   private getOrCreate(meetingId: string): Subject<MeetingProgressEvent> {
     let stream = this.streams.get(meetingId);
-    if (!stream) {
+    if (!stream || stream.closed) {
       stream = new Subject<MeetingProgressEvent>();
       this.streams.set(meetingId, stream);
     }

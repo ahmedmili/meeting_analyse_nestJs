@@ -74,13 +74,20 @@ export class MeetingsController {
           summaryModel: true,
           detectedLanguage: true,
           aiStatus: true,
+          transcript: true,
           createdAt: true,
         },
       }),
     ]);
 
+    const mappedItems = items.map((m) => ({
+      ...m,
+      transcript: undefined,
+      hasIaContent: Boolean((m.transcript ?? '').trim()),
+    }));
+
     return {
-      items,
+      items: mappedItems,
       pagination: {
         page,
         limit,

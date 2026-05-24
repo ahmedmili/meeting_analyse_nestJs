@@ -25,4 +25,13 @@ describe('MeetingProgressService', () => {
     expect(a).toEqual(['x', 'z']);
     expect(b).toEqual(['y']);
   });
+
+  it('rejoue le dernier événement aux nouveaux abonnés SSE', () => {
+    const svc = new MeetingProgressService();
+    svc.emit('m-replay', { step: 'whisperx', message: 'en cours…' });
+    const steps: string[] = [];
+    svc.stream('m-replay').subscribe((e) => steps.push(e.step));
+    expect(steps).toEqual(['whisperx']);
+    expect(svc.getLastEvent('m-replay')?.message).toBe('en cours…');
+  });
 });

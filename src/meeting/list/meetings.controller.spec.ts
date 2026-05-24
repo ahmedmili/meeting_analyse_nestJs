@@ -54,6 +54,7 @@ describe('MeetingsController', () => {
         summaryModel: null,
         detectedLanguage: null,
         aiStatus: null,
+        transcript: 'Bonjour',
         createdAt: new Date('2026-01-01'),
       },
     ];
@@ -73,7 +74,23 @@ describe('MeetingsController', () => {
       total: 1,
       totalPages: 1,
     });
-    expect(res.items).toEqual(items);
+    expect(res.items).toEqual([
+      {
+        id: 'meeting-1',
+        title: 'Test',
+        file: null,
+        participants: null,
+        meetingDate: null,
+        lang: 'fr',
+        userId: 'user-a',
+        categoryId: null,
+        summaryModel: null,
+        detectedLanguage: null,
+        aiStatus: null,
+        createdAt: items[0].createdAt,
+        hasIaContent: true,
+      },
+    ]);
     expect(mockMeeting.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         skip: 0,
