@@ -129,3 +129,46 @@ export async function retryAsync<T>(
   }
   throw lastError;
 }
+
+const SUPPORTED_LANGS = ['fr', 'en', 'ar'] as const;
+
+/** Undefined → WhisperX / Whisper auto-detect language from audio. */
+export function resolveWhisperxLanguage(lang?: string | null): string | undefined {
+  const s = (lang ?? '').trim().toLowerCase();
+  if (!s || s === 'auto') return undefined;
+  return (SUPPORTED_LANGS as readonly string[]).includes(s) ? s : undefined;
+}
+
+/** Langue pour POST /structured après détection WhisperX. */
+export function resolveStructuredLanguage(
+  detected?: string | null,
+  requestLang?: string | null,
+): string {
+  const d = (detected ?? '').trim().toLowerCase();
+  if ((SUPPORTED_LANGS as readonly string[]).includes(d)) return d;
+  return resolveWhisperxLanguage(requestLang) ?? 'fr';
+}
+
+/** Langue stockée en BDD : détectée si possible, sinon hint explicite, sinon fr. */
+export function resolvePersistedMeetingLang(
+  requestLang?: string | null,
+  detected?: string | null,
+): string {
+  return resolveStructuredLanguage(detected, requestLang);
+}
+
+/**
+ * Speaker hint for WhisperX/pyannote.
+ * Auto (undefined expectedSpeakers): no min/max → model estimates within its defaults.
+ * Manual N: range 1..N (not min=max) so the model can find fewer voices if needed.
+ */
+export function resolveWhisperxSpeakerOpts(expectedSpeakers?: number): {
+  minSpeakers?: number;
+  maxSpeakers?: number;
+} {
+  if (!Number.isFinite(expectedSpeakers) || (expectedSpeakers as number) < 2) {
+    return {};
+  }
+  const max = Math.min(8, Math.max(2, Math.round(expectedSpeakers as number)));
+  return { minSpeakers: 1, maxSpeakers: max };
+}

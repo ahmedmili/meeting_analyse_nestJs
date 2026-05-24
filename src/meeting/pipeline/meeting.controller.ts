@@ -28,6 +28,7 @@ import { buildMeetingChatContextBlock } from './meeting-pipeline-helpers.util';
 import { MeetingIngestService } from './meeting-ingest.service';
 import { buildSpeakerListsFromSpeakerInfo } from './meeting-speaker-enrichment.util';
 import { assertMeetingVisibleToRequester, MEETING_STORAGE_DIR } from '../shared';
+import { resolveWhisperxLanguage } from './meeting-pipeline-helpers.util';
 import type { SpeakerInfo } from '../../ai/ai.service';
 import { MeetingProgressService } from '../progress/meeting-progress.service';
 import { CreateMeetingDto, MeetingChatDto } from './dto/meeting.dto';
@@ -167,9 +168,9 @@ export class MeetingController {
 
     const wavBuffer = await readFile(filePath);
     const filename = basename(filePath);
-    const effectiveLang = ['fr', 'en', 'ar'].includes((meeting.lang ?? '').toLowerCase())
-      ? (meeting.lang as string)
-      : 'fr';
+    const whisperxLanguage = resolveWhisperxLanguage(
+      meeting.detectedLanguage ?? meeting.lang,
+    );
 
     const body: Record<string, unknown> = {
       ai_called: true,
@@ -195,7 +196,7 @@ export class MeetingController {
         id,
         wavBuffer,
         filename,
-        effectiveLang,
+        whisperxLanguage,
         meeting.meetingDate ?? '',
         undefined,
         body,
@@ -349,7 +350,7 @@ export class MeetingController {
         categoryId: body?.category_id ?? null,
         summaryModel: effectiveSummaryModel,
         meetingDate: body?.meeting_date ?? null,
-        lang: (body?.lang ?? 'fr') || 'fr',
+        lang: (body?.lang ?? 'auto') || 'auto',
         aiCalled: true,
         aiStatus: 'queued',
       },
@@ -359,7 +360,7 @@ export class MeetingController {
         categoryId: body?.category_id ?? null,
         summaryModel: effectiveSummaryModel,
         meetingDate: body?.meeting_date ?? null,
-        lang: (body?.lang ?? 'fr') || 'fr',
+        lang: (body?.lang ?? 'auto') || 'auto',
         aiCalled: true,
         aiStatus: 'queued',
       },
@@ -372,7 +373,7 @@ export class MeetingController {
       title: body?.title ?? '',
       meetingDate: body?.meeting_date ?? '',
       categoryId: body?.category_id ?? '',
-      lang: body?.lang ?? 'fr',
+      lang: body?.lang ?? 'auto',
       actualFormat: body?.actual_format ?? '',
       format: body?.format ?? '',
       clientMeetingId: meetingId,

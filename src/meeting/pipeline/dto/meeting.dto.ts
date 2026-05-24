@@ -37,7 +37,7 @@ export class CreateMeetingDto {
   @IsOptional()
   @Transform(({ value }) => (value === '' ? undefined : value))
   @IsString()
-  @IsIn(['fr', 'en', 'ar'])
+  @IsIn(['fr', 'en', 'ar', 'auto'])
   lang?: string;
 
   @IsOptional()

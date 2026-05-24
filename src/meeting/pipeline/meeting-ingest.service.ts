@@ -7,6 +7,10 @@ import { MeetingProgressService } from '../progress/meeting-progress.service';
 import {
   buildSummaryTemplate,
   elapsedMs,
+  resolvePersistedMeetingLang,
+  resolveStructuredLanguage,
+  resolveWhisperxLanguage,
+  resolveWhisperxSpeakerOpts,
   retryAsync,
 } from './meeting-pipeline-helpers.util';
 import { enrichSpeakersAfterDiarization } from './meeting-speaker-enrichment.util';
@@ -279,7 +283,7 @@ export class MeetingIngestService {
     meetingId: string,
     wavBuffer: Buffer,
     filename: string,
-    effectiveLang: string,
+    whisperxLanguage: string | undefined,
     meetingDate: string,
     expectedSpeakers: number | undefined,
     body: Record<string, unknown>,
@@ -307,13 +311,11 @@ export class MeetingIngestService {
         'Nous analysons les locuteurs et transcrivons chaque intervention (pipeline WhisperX)…',
     });
     // Sequential by default: parallel WhisperX + /diarize races on torch/torchvision (Windows).
+    const speakerOpts = resolveWhisperxSpeakerOpts(expectedSpeakers);
     const runWhisperx = () =>
       retryAsync(
         () =>
-          this.aiService.runWhisperxPipeline(wavBuffer, filename, effectiveLang, {
-            minSpeakers: expectedSpeakers,
-            maxSpeakers: expectedSpeakers,
-          }),
+          this.aiService.runWhisperxPipeline(wavBuffer, filename, whisperxLanguage, speakerOpts),
         MeetingIngestService.AI_RETRIES,
         (attempt, error) => {
           this.logStructured('warn', 'ai_retry', meetingId, {
@@ -464,7 +466,7 @@ export class MeetingIngestService {
         nameMap,
         identityBySpeaker,
       );
-      body.detected_language = whisperx.language ?? effectiveLang;
+      body.detected_language = whisperx.language ?? whisperxLanguage;
       const elapsedWx = whisperx.metrics?.elapsed_s;
       body.transcript_processing_seconds =
         typeof elapsedWx === 'number' ? elapsedWx : timingsMs.whisperx_pipeline / 1000;
@@ -479,8 +481,12 @@ export class MeetingIngestService {
           step: 'highlights',
           message: 'Nous repérons les points importants, les actions à suivre et les décisions…',
         });
+        const structuredLang = resolveStructuredLanguage(
+          body.detected_language as string | undefined,
+          whisperxLanguage,
+        );
         const structured = await retryAsync(
-          () => this.aiService.runStructured(transcriptText, effectiveLang),
+          () => this.aiService.runStructured(transcriptText, structuredLang),
           MeetingIngestService.AI_RETRIES,
           (attempt, error) => {
             this.logStructured('warn', 'ai_retry', meetingId, {
@@ -598,7 +604,7 @@ export class MeetingIngestService {
         user_id: effectiveUserId,
         category_id: categoryId,
         summary_model: effectiveSummaryModel,
-        lang: lang ?? 'fr',
+        lang: lang ?? 'auto',
       };
 
       const extLower = ext.toLowerCase();
@@ -612,14 +618,13 @@ export class MeetingIngestService {
         }
         body.ai_called = true;
         body.ai_status = 'processing';
-        const langParam = (lang ?? '').trim().toLowerCase();
-        const effectiveLang = ['fr', 'en', 'ar'].includes(langParam) ? langParam : 'fr';
+        const whisperxLanguage = resolveWhisperxLanguage(lang);
 
         const up = await this.applyWhisperxPipeline(
           meetingId,
           wavBuffer,
           filename,
-          effectiveLang,
+          whisperxLanguage,
           meetingDate,
           expectedSpeakers,
           body,
@@ -647,12 +652,16 @@ export class MeetingIngestService {
       });
       try {
         const dbStartMs = Date.now();
+        const persistedLang = resolvePersistedMeetingLang(
+          lang,
+          body.detected_language as string | undefined,
+        );
         const createData: any = {
           id:                          meetingId,
           title:                       (body.title as string) ?? '',
           file:                        filename,
           participants:                String(body.participants ?? ''),
-          lang:                        (lang ?? 'fr'),
+          lang:                        persistedLang,
           meetingDate:                 meetingDate,
           userId:                      effectiveUserId,
           categoryId:                  categoryId,
@@ -671,7 +680,7 @@ export class MeetingIngestService {
           title:                       (body.title as string) ?? undefined,
           file:                        filename,
           participants:                String(body.participants ?? ''),
-          lang:                        (lang ?? 'fr'),
+          lang:                        persistedLang,
           meetingDate:                 meetingDate,
           userId:                      effectiveUserId,
           categoryId:                  categoryId,
