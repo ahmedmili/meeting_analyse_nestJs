@@ -1,5 +1,6 @@
 import { Transform, Type } from 'class-transformer';
 import {
+  IsArray,
   IsIn,
   IsInt,
   IsNotEmpty,
@@ -8,7 +9,18 @@ import {
   Max,
   MaxLength,
   Min,
+  ValidateNested,
 } from 'class-validator';
+
+export class MeetingChatHistoryItemDto {
+  @IsIn(['user', 'assistant'])
+  role!: 'user' | 'assistant';
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(4000)
+  content!: string;
+}
 
 export class CreateMeetingDto {
   @IsOptional()
@@ -69,4 +81,10 @@ export class MeetingChatDto {
   @IsNotEmpty()
   @MaxLength(8000)
   message!: string;
+
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => MeetingChatHistoryItemDto)
+  history?: MeetingChatHistoryItemDto[];
 }

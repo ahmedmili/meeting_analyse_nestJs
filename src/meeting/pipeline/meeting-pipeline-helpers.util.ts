@@ -1,4 +1,84 @@
-import type { SpeakerInfo, SpeakerVoiceEmbeddingPipeline } from '../../ai/ai.service';
+import type { SpeakerInfo, SpeakerVoiceEmbeddingPipeline, SummarizeResponse } from '../../ai/ai.service';
+
+const SUMMARY_STUB_MARKERS = [
+  'disabled_temporarily',
+  'Synthèse IA temporairement désactivée',
+  'Synthèse IA indisponible',
+];
+
+/** True si le résumé stocké est l’ancien stub ou un repli d’échec minimal. */
+export function isStubOrFallbackSummary(summary: unknown): boolean {
+  const s = summary as Record<string, unknown> | null;
+  if (!s || typeof s !== 'object') return true;
+  const model = String(s.model ?? '').toLowerCase();
+  if (model === 'disabled_temporarily' || model.endsWith('_fallback')) return true;
+  const kp = s.key_points;
+  if (Array.isArray(kp) && kp.some((p) => SUMMARY_STUB_MARKERS.some((m) => String(p).includes(m)))) {
+    return true;
+  }
+  return false;
+}
+
+/** Corps résumé pour l’ingest : Python /summarize ou repli transcript (TF-IDF-style). */
+export function resolveIngestSummaryBody(
+  transcript: string,
+  summarize: SummarizeResponse | null | undefined,
+): { context: string; key_points: string[]; modelUsed: string } {
+  if (summarize?.ok) {
+    const ctx = (summarize.context ?? '').trim();
+    const keyPoints = (summarize.key_points ?? []).map(String).filter((p) => p.trim());
+    if (ctx || keyPoints.length) {
+      return {
+        context: ctx,
+        key_points: keyPoints.length ? keyPoints : [ctx.slice(0, 500)],
+        modelUsed: summarize.model_used?.trim() || 'default',
+      };
+    }
+  }
+  const err = summarize?.error?.trim();
+  const excerpt = transcript.slice(0, 2000) + (transcript.length > 2000 ? '…' : '');
+  return {
+    context: excerpt,
+    key_points: [
+      err
+        ? `Synthèse IA indisponible (${err}). Aperçu brut du transcript ci-dessus.`
+        : 'Synthèse IA indisponible. Aperçu brut du transcript ci-dessus.',
+    ],
+    modelUsed: 'tfidf_fallback',
+  };
+}
+
+/** Derniers tours de chat envoyés au service Python (max 6 tours, ~4k caractères). */
+export function capMeetingChatHistory(
+  history: { role: 'user' | 'assistant'; content: string }[] | undefined,
+): { role: 'user' | 'assistant'; content: string }[] {
+  const items = (history ?? [])
+    .filter((h) => h?.content?.trim() && (h.role === 'user' || h.role === 'assistant'))
+    .slice(-6);
+  let chars = 0;
+  const out: { role: 'user' | 'assistant'; content: string }[] = [];
+  for (let i = items.length - 1; i >= 0; i--) {
+    const content = items[i].content.trim();
+    if (chars + content.length > 4000) break;
+    chars += content.length;
+    out.unshift({ role: items[i].role, content });
+  }
+  return out;
+}
+
+/** Extrait transcript pour le chat : tête + queue pour les longues réunions. */
+export function buildTranscriptExcerptForChat(
+  transcript: string,
+  opts?: { headChars?: number; tailChars?: number },
+): string {
+  const raw = (transcript ?? '').trim();
+  if (!raw) return '';
+  const head = opts?.headChars ?? 9000;
+  const tail = opts?.tailChars ?? 9000;
+  if (raw.length <= head + tail) return raw;
+  const tailText = raw.slice(-tail);
+  return `${raw.slice(0, head)}\n\n[… section centrale omise …]\n\n${tailText}`;
+}
 
 /** Résumé : métadonnées + résumé structuré JSON. */
 export function buildMeetingChatContextBlock(meeting: {
@@ -6,27 +86,44 @@ export function buildMeetingChatContextBlock(meeting: {
   meetingDate: string | null;
   participants: string | null;
   aiStatus: string | null;
+  detectedLanguage?: string | null;
   summary: unknown;
   structured: unknown;
+  diarizedTranscript?: unknown;
 }): string {
   const lines: string[] = [];
   lines.push(`Titre: ${meeting.title || 'Réunion'}`);
   if (meeting.meetingDate) lines.push(`Date: ${meeting.meetingDate}`);
   if (meeting.participants) lines.push(`Participants: ${meeting.participants}`);
   if (meeting.aiStatus) lines.push(`Statut IA: ${meeting.aiStatus}`);
+  const detected = (meeting.detectedLanguage ?? '').trim();
+  if (detected) lines.push(`Langue détectée: ${detected}`);
   const s = meeting.summary as Record<string, unknown> | null;
   if (s && typeof s === 'object') {
     const ctx = typeof s.context === 'string' ? s.context : '';
     if (ctx) lines.push(`Résumé: ${ctx}`);
     const kp = s.key_points;
-    if (Array.isArray(kp) && kp.length) lines.push(`Points clés: ${kp.map(String).join(' | ')}`);
+    if (Array.isArray(kp) && kp.length) lines.push(`Points clés (résumé): ${kp.map(String).join(' | ')}`);
   }
   const st = meeting.structured as Record<string, unknown> | null;
   if (st && typeof st === 'object') {
+    const stKp = st.key_points;
+    if (Array.isArray(stKp) && stKp.length) {
+      lines.push(`Points clés (structuré): ${stKp.map(String).join(' | ')}`);
+    }
     const acts = st.actions;
     const decs = st.decisions;
     if (Array.isArray(acts) && acts.length) lines.push(`Actions: ${acts.map(String).join(' | ')}`);
     if (Array.isArray(decs) && decs.length) lines.push(`Décisions: ${decs.map(String).join(' | ')}`);
+  }
+  const diarized = meeting.diarizedTranscript;
+  if (Array.isArray(diarized) && diarized.length > 0) {
+    const turns = diarized.slice(0, 12) as { speaker?: string; text?: string }[];
+    const excerpt = turns
+      .map((t) => `${t.speaker ?? '?'}: ${String(t.text ?? '').trim()}`)
+      .filter((l) => l.length > 2)
+      .join('\n');
+    if (excerpt) lines.push(`Extrait dialogue:\n${excerpt}`);
   }
   return lines.join('\n');
 }

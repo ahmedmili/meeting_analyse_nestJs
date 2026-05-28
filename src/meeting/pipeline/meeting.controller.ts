@@ -8,6 +8,7 @@ import {
   NotFoundException,
   Param,
   Post,
+  Query,
   Req,
   ServiceUnavailableException,
   UnauthorizedException,
@@ -19,16 +20,19 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import type { Request } from 'express';
 import { ClerkAuthGuard } from '../../auth/clerk-auth.guard';
 import { existsSync } from 'fs';
-import { readFile, unlink } from 'fs/promises';
+import { unlink } from 'fs/promises';
 import { basename, join } from 'path';
 import { memoryStorage } from 'multer';
 import { AiService } from '../../ai/ai.service';
 import { PrismaService } from '../../prisma/prisma.service';
-import { buildMeetingChatContextBlock } from './meeting-pipeline-helpers.util';
+import {
+  buildMeetingChatContextBlock,
+  buildTranscriptExcerptForChat,
+  capMeetingChatHistory,
+} from './meeting-pipeline-helpers.util';
 import { MeetingIngestService } from './meeting-ingest.service';
 import { buildSpeakerListsFromSpeakerInfo } from './meeting-speaker-enrichment.util';
 import { assertMeetingVisibleToRequester, MEETING_STORAGE_DIR } from '../shared';
-import { resolveWhisperxLanguage } from './meeting-pipeline-helpers.util';
 import type { SpeakerInfo } from '../../ai/ai.service';
 import { MeetingProgressService } from '../progress/meeting-progress.service';
 import { CreateMeetingDto, MeetingChatDto } from './dto/meeting.dto';
@@ -146,126 +150,50 @@ export class MeetingController {
     return { ok: true, id };
   }
 
-  /** POST /meeting/:id/reprocess — relance le pipeline IA depuis l'audio WAV stocké. */
+  /** POST /meeting/:id/reprocess — relance le pipeline IA depuis l'audio WAV stocké (async). */
   @Post(':id/reprocess')
-  async reprocessMeeting(@Req() req: Request, @Param('id') id: string) {
+  async reprocessMeeting(
+    @Req() req: Request,
+    @Param('id') id: string,
+    @Query('force') force?: string,
+  ) {
     const existing = await this.prisma.meeting.findUnique({ where: { id } });
     if (!existing) throw new NotFoundException(`Réunion introuvable : ${id}`);
     assertMeetingVisibleToRequester(req, existing.userId);
 
+    if (!existing.file) throw new BadRequestException('Aucun audio disponible');
+
+    const filePath = join(MEETING_STORAGE_DIR, basename(existing.file.replace(/\\/g, '/')));
+    if (!existsSync(filePath)) throw new NotFoundException('Fichier audio introuvable sur le serveur');
+
+    const allowForce = force === 'true' || force === '1';
     const claim = await this.prisma.meeting.updateMany({
       where: { id, NOT: { aiStatus: 'processing' } },
       data: { aiCalled: true, aiStatus: 'processing' },
     });
     if (claim.count === 0) {
-      throw new BadRequestException('Un retraitement est déjà en cours pour cette réunion');
-    }
-    const meeting = existing;
-    if (!meeting.file) throw new BadRequestException('Aucun audio disponible');
-
-    const filePath = join(MEETING_STORAGE_DIR, basename(meeting.file.replace(/\\/g, '/')));
-    if (!existsSync(filePath)) throw new NotFoundException('Fichier audio introuvable sur le serveur');
-
-    const wavBuffer = await readFile(filePath);
-    const filename = basename(filePath);
-    const whisperxLanguage = resolveWhisperxLanguage(
-      meeting.detectedLanguage ?? meeting.lang,
-    );
-
-    const body: Record<string, unknown> = {
-      ai_called: true,
-      ai_status: 'processing',
-    };
-
-    try {
-      this.meetingProgress.emit(id, {
-        step: 'load_audio',
-        message: 'Fichier existant chargé. Relance du pipeline IA…',
-      });
-
-      body['title'] = meeting.title ?? 'Réunion';
-      const timingsMs: Record<string, number> = {};
-      const stageEvents: Array<{
-        stage: string;
-        started_at_ms: number;
-        ended_at_ms?: number;
-        ok?: boolean;
-        error?: string;
-      }> = [];
-      const up = await this.meetingIngest.applyWhisperxPipeline(
-        id,
-        wavBuffer,
-        filename,
-        whisperxLanguage,
-        meeting.meetingDate ?? '',
-        undefined,
-        body,
-        timingsMs,
-        stageEvents,
-      );
-      const reprocessAudioArtifacts = up.storedAudioArtifacts;
-      const reprocessPhase2FollowUp = up.phase2FollowUp;
-
-      const participantsForSummary =
-        String(body['participants'] ?? '').trim() || String(meeting.participants ?? '').trim();
-      const transcriptText = String(body['transcript'] ?? '').trim();
-      if (!transcriptText) {
-        throw new BadGatewayException(
-          String(body['transcript_error'] ?? '') || 'Échec pipeline WhisperX (transcript vide)',
-        );
+      if (!allowForce) {
+        throw new BadRequestException('Un retraitement est déjà en cours pour cette réunion');
       }
-      body['ai_status'] = 'reprocess_ok';
-
-      this.meetingProgress.emit(id, {
-        step: 'save',
-        message: 'Nous sauvegardons les résultats dans la réunion existante…',
-      });
-      const updateData: any = {
-        participants: participantsForSummary,
-        transcript: body['transcript'] as string,
-        detectedLanguage: body['detected_language'] as string | undefined,
-        transcriptProcessingSeconds: body['transcript_processing_seconds'] as number | undefined,
-        diarizedTranscript: body['diarized_transcript'] as object | undefined,
-        diarizationSegments: body['diarization_segments'] as object | undefined,
-        summary: body['summary'] as object | undefined,
-        structured: body['structured'] as object | undefined,
-        aiCalled: true,
-        aiStatus: 'reprocess_ok',
-      };
-      if (body['speaker_info'] !== undefined) {
-        updateData.speakerInfo = body['speaker_info'] as object;
-      }
-      if (reprocessAudioArtifacts !== undefined) {
-        updateData.audioArtifacts = reprocessAudioArtifacts;
-      }
-
-      const updated = await this.prisma.meeting.update({
+      await this.prisma.meeting.update({
         where: { id },
-        data: updateData,
+        data: { aiCalled: true, aiStatus: 'processing' },
       });
-
-      this.meetingIngest.scheduleArtifactsPhase2Async(id, filename, reprocessPhase2FollowUp);
-
-      this.meetingProgress.emit(id, {
-        step: 'saved',
-        message: 'Traitement terminé. Les nouveaux résultats sont prêts.',
-        done: true,
-      });
-      return this.mapMeetingResponse(updated);
-    } catch (error) {
-      await this.prisma.meeting
-        .update({
-          where: { id },
-          data: { aiCalled: true, aiStatus: 'error' },
-        })
-        .catch(() => undefined);
-      this.meetingProgress.emit(id, {
-        step: 'error',
-        message: 'Le retraitement a échoué. Vérifiez les logs et réessayez.',
-        done: true,
-      });
-      throw error;
     }
+
+    const runId = this.meetingIngest.startReprocessRun(id);
+    void this.meetingIngest.reprocessFromStoredAudio(id, runId).catch((error: unknown) => {
+      const msg = error instanceof Error ? error.message : String(error);
+      console.error(`[MeetingController] Background reprocess failed for ${id}:`, msg);
+    });
+
+    return {
+      ok: true,
+      accepted: true,
+      meeting_id: id,
+      ai_status: 'processing',
+      message: 'Retraitement lancé en arrière-plan',
+    };
   }
 
   /** POST /meeting/:id/chat — assistant Q/R sur le contenu IA de la réunion. */
@@ -283,20 +211,37 @@ export class MeetingController {
     if (!msg) throw new BadRequestException('message requis');
     if (msg.length > 8000) throw new BadRequestException('message trop long (max 8000 caractères)');
 
-    const meetingContext = buildMeetingChatContextBlock(meeting);
-    const transcriptExcerpt = (meeting.transcript ?? '').trim().slice(0, 18000);
-    if (!meetingContext.trim() && !transcriptExcerpt) {
+    const meetingContext = buildMeetingChatContextBlock({
+      title: meeting.title,
+      meetingDate: meeting.meetingDate,
+      participants: meeting.participants,
+      aiStatus: meeting.aiStatus,
+      detectedLanguage: meeting.detectedLanguage,
+      summary: meeting.summary,
+      structured: meeting.structured,
+      diarizedTranscript: meeting.diarizedTranscript,
+    });
+    let transcriptExcerpt = buildTranscriptExcerptForChat(meeting.transcript ?? '');
+    if (!transcriptExcerpt.trim() && Array.isArray(meeting.diarizedTranscript)) {
+      const lines = (meeting.diarizedTranscript as { speaker?: string; text?: string }[])
+        .map((t) => `${t.speaker ?? '?'}: ${String(t.text ?? '').trim()}`)
+        .filter((l) => l.length > 2);
+      transcriptExcerpt = buildTranscriptExcerptForChat(lines.join('\n'));
+    }
+    if (!meetingContext.trim() && !transcriptExcerpt.trim()) {
       throw new BadRequestException('Aucun résumé ni transcription disponible pour cette réunion');
     }
 
-    const langRaw = (meeting.lang ?? 'fr').toLowerCase();
+    const langRaw = (meeting.detectedLanguage ?? meeting.lang ?? 'fr').toLowerCase();
     const lang = ['fr', 'en', 'ar'].includes(langRaw) ? langRaw : 'fr';
+    const history = capMeetingChatHistory(body.history);
 
     const out = await this.aiService.runMeetingChat({
       message: msg,
       meeting_context: meetingContext,
       transcript_excerpt: transcriptExcerpt,
       lang,
+      history,
     });
     if (!out) {
       throw new ServiceUnavailableException('Service IA indisponible (AI_SERVICE_URL non défini ou injoignable)');
@@ -386,6 +331,11 @@ export class MeetingController {
           data: { aiCalled: true, aiStatus: 'error' },
         })
         .catch(() => undefined);
+      this.meetingProgress.emit(meetingId, {
+        step: 'error',
+        message: 'Le traitement en arrière-plan a échoué. Vous pouvez relancer depuis l’historique.',
+        done: true,
+      });
       console.error(`[MeetingController] Background ingest failed for ${meetingId}:`, msg);
     });
 

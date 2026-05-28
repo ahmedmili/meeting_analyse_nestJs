@@ -59,7 +59,7 @@ Copier `.env.example` en `.env` et ajuster si besoin :
 - `FRONTEND_ORIGIN` : origine CORS du frontend Angular (**doit** être l’URL exacte du navigateur, ex. `http://localhost:3000` si le SPA tourne sur le port 3000). Par défaut `http://localhost:4200`. Le backend autorise aussi explicitement `http://localhost:4200` et `http://localhost:3000` pour le développement local.
 - `CLERK_SECRET_KEY` : si défini, les routes protégées exigent `Authorization: Bearer <jeton de session Clerk>` ; doit être **le même projet Clerk** que la clé publishable du frontend (`pk_…`).
 - `STORAGE_DIR` : dossier de stockage des fichiers (défaut `storage`)
-- `AI_SERVICE_URL` : URL du microservice Python (ex. `http://127.0.0.1:8000`). Si défini, POST `/meeting` lance le **pipeline WhisperX** (`POST /api/whisperx_pipeline`) en parallèle avec **MFCC diarize** (`POST /api/diarize`) pour les embeddings de matching, puis `POST /structured`. En cas d’échec : `ai_status` / `transcript_error`. Voir `AI_TIMEOUT_WHISPERX_PIPELINE_MS` dans `.env.example`.
+- `AI_SERVICE_URL` : URL du microservice Python (ex. `http://127.0.0.1:8000`). Si défini, POST `/meeting` lance le **pipeline WhisperX** (`POST /api/whisperx_pipeline`) en parallèle avec **MFCC diarize** (`POST /api/diarize`) pour les embeddings de matching, puis en parallèle `POST /summarize` et `POST /structured`. En cas d’échec : `ai_status` / `transcript_error`. Voir `AI_TIMEOUT_WHISPERX_PIPELINE_MS` et `AI_TIMEOUT_SUMMARIZE_MS` dans `.env.example`.
 - `PROGRESS_STREAM_SECRET` : secret pour signer les jetons du flux SSE (`/meeting/progress/:id?t=...`). Si vide, le backend utilise `CLERK_SECRET_KEY` lorsque défini. Voir aussi `REQUIRE_PROGRESS_STREAM_TOKEN` dans `.env.example`.
 
 ### Progression (SSE) et erreurs 401

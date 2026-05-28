@@ -121,6 +121,14 @@ export interface StructuredResponse {
   error?: string;
 }
 
+export interface SummarizeResponse {
+  ok: boolean;
+  model_used?: string;
+  context?: string;
+  key_points?: string[];
+  error?: string;
+}
+
 export interface MeetingChatResponse {
   ok: boolean;
   reply?: string;
@@ -133,6 +141,7 @@ type AiStage =
   | 'diarize'
   | 'whisperx_pipeline'
   | 'structured'
+  | 'summarize'
   | 'meeting_chat'
   | 'speaker'
   | 'artifacts';
@@ -175,6 +184,7 @@ export class AiService {
       whisperx_pipeline:
         Number.parseInt(process.env.AI_TIMEOUT_WHISPERX_PIPELINE_MS ?? '1200000', 10) || 1200000,
       structured: Number.parseInt(process.env.AI_TIMEOUT_STRUCTURED_MS ?? '120000', 10) || 120000,
+      summarize: Number.parseInt(process.env.AI_TIMEOUT_SUMMARIZE_MS ?? '120000', 10) || 120000,
       meeting_chat: Number.parseInt(process.env.AI_TIMEOUT_MEETING_CHAT_MS ?? '90000', 10) || 90000,
       speaker: Number.parseInt(process.env.AI_TIMEOUT_SPEAKER_MS ?? '45000', 10) || 45000,
       artifacts: Number.parseInt(process.env.AI_TIMEOUT_ARTIFACTS_MS ?? '1200000', 10) || 1200000,
@@ -252,6 +262,7 @@ export class AiService {
           await this._sleep(backoffMs);
         } else if (attempt < maxRetries && isTimeout) {
           console.log(`[AI] skip retry ${stage} after timeout (${timeoutMs}ms)`);
+          throw error;
         }
       } finally {
         clearTimeout(timeout);
@@ -454,6 +465,7 @@ export class AiService {
           body: JSON.stringify({ transcript: transcript.trim(), lang: lang || 'fr' }),
         },
         'structured',
+        0,
       );
       if (json.ok) {
         console.log(
@@ -472,6 +484,41 @@ export class AiService {
   }
 
   /**
+   * Synthèse du transcript : POST /summarize (Ollama → Flan-T5 → TF-IDF côté Python).
+   */
+  async runSummarize(transcript: string, lang: string = 'fr'): Promise<SummarizeResponse | null> {
+    if (!this.baseUrl || !transcript?.trim()) return null;
+    const url = `${this.baseUrl}/summarize`;
+    console.log('[AI] Appel Python Summarize:', url);
+    try {
+      const json = await this._requestJson<SummarizeResponse>(
+        url,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ transcript: transcript.trim(), lang: lang || 'fr' }),
+        },
+        'summarize',
+        0,
+      );
+      if (json.ok) {
+        console.log(
+          '[AI] Python Summarize OK – model:',
+          json.model_used ?? '?',
+          ',',
+          json.key_points?.length ?? 0,
+          'points',
+        );
+      }
+      return json;
+    } catch (e) {
+      const err = e instanceof Error ? e.message : String(e);
+      console.log('[AI] Python Summarize exception:', err);
+      return { ok: false, error: err };
+    }
+  }
+
+  /**
    * Q/R sur une réunion : POST /meeting_chat (contexte + extrait transcript côté Nest).
    */
   async runMeetingChat(payload: {
@@ -479,6 +526,7 @@ export class AiService {
     meeting_context: string;
     transcript_excerpt: string;
     lang: string;
+    history?: { role: 'user' | 'assistant'; content: string }[];
   }): Promise<MeetingChatResponse | null> {
     if (!this.baseUrl) return null;
     const url = `${this.baseUrl}/meeting_chat`;
@@ -493,9 +541,11 @@ export class AiService {
             meeting_context: payload.meeting_context,
             transcript_excerpt: payload.transcript_excerpt,
             lang: payload.lang || 'fr',
+            ...(payload.history?.length ? { history: payload.history } : {}),
           }),
         },
         'meeting_chat',
+        0,
       );
     } catch (e) {
       const err = e instanceof Error ? e.message : String(e);

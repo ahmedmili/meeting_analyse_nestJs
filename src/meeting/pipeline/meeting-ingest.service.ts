@@ -1,12 +1,14 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { writeFile } from 'fs/promises';
-import { join, resolve } from 'path';
+import { existsSync } from 'fs';
+import { readFile, writeFile } from 'fs/promises';
+import { basename, join, resolve } from 'path';
 import { AiService } from '../../ai/ai.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { MeetingProgressService } from '../progress/meeting-progress.service';
 import {
   buildSummaryTemplate,
   elapsedMs,
+  resolveIngestSummaryBody,
   resolvePersistedMeetingLang,
   resolveStructuredLanguage,
   resolveWhisperxLanguage,
@@ -47,11 +49,14 @@ export type MeetingIngestUploadParams = {
 @Injectable()
 export class MeetingIngestService {
   private static readonly AI_RETRIES = 1;
+  /** Summarize/structured: no retry — model load timeouts would double wait on single-worker Python. */
+  private static readonly AI_LIGHT_RETRIES = 0;
   private static readonly MAX_CONCURRENT_INGEST =
     Number.parseInt(process.env.MEETING_INGEST_CONCURRENCY ?? '2', 10) || 2;
   private static readonly QUEUE_WAIT_TIMEOUT_MS =
     Number.parseInt(process.env.MEETING_INGEST_QUEUE_TIMEOUT_MS ?? '180000', 10) || 180000;
   private readonly logger = new Logger(MeetingIngestService.name);
+  private readonly activeReprocessRuns = new Map<string, string>();
 
   constructor(
     private readonly aiService: AiService,
@@ -79,6 +84,40 @@ export class MeetingIngestService {
 
   private async sleep(ms: number): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  startReprocessRun(meetingId: string): string {
+    const runId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    this.activeReprocessRuns.set(meetingId, runId);
+    return runId;
+  }
+
+  private isCurrentReprocessRun(meetingId: string, runId: string): boolean {
+    return this.activeReprocessRuns.get(meetingId) === runId;
+  }
+
+  private finishReprocessRun(meetingId: string, runId: string): void {
+    if (this.isCurrentReprocessRun(meetingId, runId)) {
+      this.activeReprocessRuns.delete(meetingId);
+    }
+  }
+
+  private async waitForProcessingCapacity(meetingId: string): Promise<void> {
+    const startedAt = Date.now();
+    while (Date.now() - startedAt < MeetingIngestService.QUEUE_WAIT_TIMEOUT_MS) {
+      const processing = await this.prisma.meeting.count({
+        where: { aiStatus: 'processing' },
+      });
+      if (processing <= MeetingIngestService.MAX_CONCURRENT_INGEST) {
+        return;
+      }
+      this.logStructured('warn', 'processing_capacity_wait', meetingId, {
+        processing,
+        max: MeetingIngestService.MAX_CONCURRENT_INGEST,
+      });
+      await this.sleep(750);
+    }
+    throw new Error('Processing queue timeout');
   }
 
   private async acquireIngestSlot(meetingId: string): Promise<void> {
@@ -476,18 +515,29 @@ export class MeetingIngestService {
         body.diarized_transcript = diarizedRows;
 
         const summarizeStartMs = Date.now();
-        stageEvents.push({ stage: 'structured', started_at_ms: Date.now() });
-        this.meetingProgress.emit(meetingId, {
-          step: 'highlights',
-          message: 'Nous repérons les points importants, les actions à suivre et les décisions…',
-        });
         const structuredLang = resolveStructuredLanguage(
           body.detected_language as string | undefined,
           whisperxLanguage,
         );
+        stageEvents.push({ stage: 'structured', started_at_ms: Date.now() });
+        stageEvents.push({ stage: 'summarize', started_at_ms: Date.now() });
+        this.meetingProgress.emit(meetingId, {
+          step: 'summary',
+          message: 'Nous rédigeons le résumé et les points clés…',
+        });
+        const sumEv = stageEvents.find((e) => e.stage === 'summarize');
+        const summarize = await this.aiService.runSummarize(transcriptText, structuredLang);
+        if (sumEv) {
+          sumEv.ended_at_ms = Date.now();
+          sumEv.ok = !!summarize?.ok;
+        }
+        this.meetingProgress.emit(meetingId, {
+          step: 'highlights',
+          message: 'Nous repérons les points importants, les actions à suivre et les décisions…',
+        });
         const structured = await retryAsync(
           () => this.aiService.runStructured(transcriptText, structuredLang),
-          MeetingIngestService.AI_RETRIES,
+          MeetingIngestService.AI_LIGHT_RETRIES,
           (attempt, error) => {
             this.logStructured('warn', 'ai_retry', meetingId, {
               stage: 'structured',
@@ -497,25 +547,22 @@ export class MeetingIngestService {
           },
         );
         timingsMs.summarize_structured = elapsedMs(summarizeStartMs);
-        const structEv = stageEvents[stageEvents.length - 1];
-        structEv.ended_at_ms = Date.now();
-        structEv.ok = !!structured?.ok;
+        const structEv = stageEvents.find((e) => e.stage === 'structured');
+        if (structEv) {
+          structEv.ended_at_ms = Date.now();
+          structEv.ok = !!structured?.ok;
+        }
 
-        const summaryModelUsed = 'disabled_temporarily';
-        const summaryContext =
-          transcriptText.slice(0, 2000) + (transcriptText.length > 2000 ? '…' : '');
-        const summaryKeyPoints = [
-          'Synthèse IA temporairement désactivée pour accélérer le pipeline.',
-        ];
+        const summaryBody = resolveIngestSummaryBody(transcriptText, summarize);
         body.summary = buildSummaryTemplate(
           body.title as string,
           meetingDate,
           String(body.participants ?? ''),
           {
-            context: summaryContext,
-            key_points: summaryKeyPoints,
+            context: summaryBody.context,
+            key_points: summaryBody.key_points,
           },
-          summaryModelUsed,
+          summaryBody.modelUsed,
         );
 
         if (structured?.ok) {
@@ -783,6 +830,144 @@ export class MeetingIngestService {
       return body;
     } finally {
       // Slot is represented by aiStatus=processing and released by final status transition.
+    }
+  }
+
+  /** Background reprocess from stored WAV — emits SSE progress with done:true on completion. */
+  async reprocessFromStoredAudio(meetingId: string, runId: string): Promise<void> {
+    const meeting = await this.prisma.meeting.findUnique({ where: { id: meetingId } });
+    if (!meeting?.file) {
+      if (this.isCurrentReprocessRun(meetingId, runId)) {
+        await this.markMeetingStatus(meetingId, 'error');
+        this.meetingProgress.emit(meetingId, {
+          step: 'error',
+          message: 'Fichier audio introuvable pour le retraitement.',
+          done: true,
+        });
+        this.finishReprocessRun(meetingId, runId);
+      }
+      return;
+    }
+
+    const filePath = join(MEETING_STORAGE_DIR, basename(meeting.file.replace(/\\/g, '/')));
+    if (!existsSync(filePath)) {
+      if (this.isCurrentReprocessRun(meetingId, runId)) {
+        await this.markMeetingStatus(meetingId, 'error');
+        this.meetingProgress.emit(meetingId, {
+          step: 'error',
+          message: 'Fichier audio introuvable sur le serveur.',
+          done: true,
+        });
+        this.finishReprocessRun(meetingId, runId);
+      }
+      return;
+    }
+
+    const wavBuffer = await readFile(filePath);
+    const filename = basename(filePath);
+    const whisperxLanguage = resolveWhisperxLanguage(meeting.detectedLanguage ?? meeting.lang);
+
+    const body: Record<string, unknown> = {
+      ai_called: true,
+      ai_status: 'processing',
+      title: meeting.title ?? 'Réunion',
+    };
+
+    try {
+      await this.waitForProcessingCapacity(meetingId);
+      if (!this.isCurrentReprocessRun(meetingId, runId)) return;
+
+      this.meetingProgress.emit(meetingId, {
+        step: 'load_audio',
+        message: 'Fichier existant chargé. Relance du pipeline IA…',
+      });
+
+      const timingsMs: Record<string, number> = {};
+      const stageEvents: Array<{
+        stage: string;
+        started_at_ms: number;
+        ended_at_ms?: number;
+        ok?: boolean;
+        error?: string;
+      }> = [];
+
+      const up = await this.applyWhisperxPipeline(
+        meetingId,
+        wavBuffer,
+        filename,
+        whisperxLanguage,
+        meeting.meetingDate ?? '',
+        undefined,
+        body,
+        timingsMs,
+        stageEvents,
+      );
+
+      if (!this.isCurrentReprocessRun(meetingId, runId)) return;
+
+      const transcriptText = String(body['transcript'] ?? '').trim();
+      if (!transcriptText) {
+        throw new Error(
+          String(body['transcript_error'] ?? '') || 'Échec pipeline WhisperX (transcript vide)',
+        );
+      }
+
+      this.meetingProgress.emit(meetingId, {
+        step: 'save',
+        message: 'Nous sauvegardons les résultats dans la réunion existante…',
+      });
+
+      const participantsForSummary =
+        String(body['participants'] ?? '').trim() || String(meeting.participants ?? '').trim();
+
+      const updateData: Record<string, unknown> = {
+        participants: participantsForSummary,
+        transcript: body['transcript'],
+        detectedLanguage: body['detected_language'],
+        transcriptProcessingSeconds: body['transcript_processing_seconds'],
+        diarizedTranscript: body['diarized_transcript'],
+        diarizationSegments: body['diarization_segments'],
+        summary: body['summary'],
+        structured: body['structured'],
+        aiCalled: true,
+        aiStatus: 'reprocess_ok',
+      };
+      if (body['speaker_info'] !== undefined) {
+        updateData.speakerInfo = body['speaker_info'];
+      }
+      if (up.storedAudioArtifacts !== undefined) {
+        updateData.audioArtifacts = up.storedAudioArtifacts;
+      }
+
+      await this.prisma.meeting.update({
+        where: { id: meetingId },
+        data: updateData as object,
+      });
+
+      this.scheduleArtifactsPhase2Async(meetingId, filename, up.phase2FollowUp);
+
+      this.meetingProgress.emit(meetingId, {
+        step: 'saved',
+        message: 'Traitement terminé. Les nouveaux résultats sont prêts.',
+        done: true,
+      });
+    } catch (error) {
+      if (!this.isCurrentReprocessRun(meetingId, runId)) return;
+      const msg = error instanceof Error ? error.message : String(error);
+      this.logStructured('error', 'reprocess_failed', meetingId, { error: msg });
+      await this.prisma.meeting
+        .update({
+          where: { id: meetingId },
+          data: { aiCalled: true, aiStatus: 'error' },
+        })
+        .catch(() => undefined);
+      this.meetingProgress.emit(meetingId, {
+        step: 'error',
+        message: 'Le retraitement a échoué. Vérifiez les logs et réessayez.',
+        done: true,
+      });
+    } finally {
+      this.finishReprocessRun(meetingId, runId);
     }
   }
 }
