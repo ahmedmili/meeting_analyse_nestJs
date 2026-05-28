@@ -37,7 +37,27 @@ model Meeting {
 
   createdAt                   DateTime @default(now()) @map("created_at")
 
+  chatMessages                MeetingChatMessage[]
+
   @@map("meetings")
+}
+
+model MeetingChatMessage {
+  id            String   @id @default(uuid())
+  meetingId     String   @map("meeting_id")
+  userId        String?  @map("user_id")
+  role          String
+  content       String
+  modelUsed     String?  @map("model_used")
+  sources       Json?
+  retrievalUsed Boolean? @map("retrieval_used")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  meeting Meeting @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+
+  @@index([meetingId, createdAt], map: "meeting_chat_messages_meeting_created_idx")
+  @@index([userId, createdAt], map: "meeting_chat_messages_user_created_idx")
+  @@map("meeting_chat_messages")
 }
 
 // ─── Profils vocaux ───────────────────────────────────────────────────────────

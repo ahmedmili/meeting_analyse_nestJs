@@ -17,6 +17,7 @@ import {
   UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
+import type { Prisma } from '@prisma/client';
 import type { Request } from 'express';
 import { ClerkAuthGuard } from '../../auth/clerk-auth.guard';
 import { existsSync } from 'fs';
@@ -36,6 +37,16 @@ import { assertMeetingVisibleToRequester, MEETING_STORAGE_DIR } from '../shared'
 import type { SpeakerInfo } from '../../ai/ai.service';
 import { MeetingProgressService } from '../progress/meeting-progress.service';
 import { CreateMeetingDto, MeetingChatDto } from './dto/meeting.dto';
+
+type PersistedChatMessage = {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  model_used?: string;
+  sources?: { id: string; score?: number; preview: string }[];
+  retrieval_used?: boolean;
+  created_at: Date;
+};
 
 @UseGuards(ClerkAuthGuard)
 @Controller(['meeting', 'meetings'])
@@ -66,6 +77,36 @@ export class MeetingController {
       return id;
     }
     return (bodyUserId ?? '').trim() || 'default-user';
+  }
+
+  private resolveChatUserId(req: Request, meetingUserId: string | null | undefined): string {
+    const secret = process.env.CLERK_SECRET_KEY?.trim();
+    if (secret) {
+      return req.authUserId ?? 'default-user';
+    }
+    return (meetingUserId ?? '').trim() || 'default-user';
+  }
+
+  private mapChatMessage(message: {
+    id: string;
+    role: string;
+    content: string;
+    modelUsed: string | null;
+    sources: Prisma.JsonValue | null;
+    retrievalUsed: boolean | null;
+    createdAt: Date;
+  }): PersistedChatMessage {
+    return {
+      id: message.id,
+      role: message.role === 'assistant' ? 'assistant' : 'user',
+      text: message.content,
+      model_used: message.modelUsed ?? undefined,
+      sources: Array.isArray(message.sources)
+        ? (message.sources as { id: string; score?: number; preview: string }[])
+        : [],
+      retrieval_used: message.retrievalUsed ?? undefined,
+      created_at: message.createdAt,
+    };
   }
 
   private mapMeetingResponse(meeting: any): Record<string, unknown> {
@@ -196,13 +237,54 @@ export class MeetingController {
     };
   }
 
+  /** GET /meeting/:id/chat — historique persistant du chat réunion. */
+  @Get(':id/chat')
+  async getMeetingChatHistory(
+    @Req() req: Request,
+    @Param('id') id: string,
+  ): Promise<{ messages: PersistedChatMessage[] }> {
+    const meeting = await this.prisma.meeting.findUnique({ where: { id }, select: { id: true, userId: true } });
+    if (!meeting) throw new NotFoundException(`Réunion introuvable : ${id}`);
+    assertMeetingVisibleToRequester(req, meeting.userId);
+    const chatUserId = this.resolveChatUserId(req, meeting.userId);
+    const messages = await this.prisma.meetingChatMessage.findMany({
+      where: { meetingId: id, userId: chatUserId },
+      orderBy: { createdAt: 'asc' },
+      take: 300,
+    });
+    return { messages: messages.map((m) => this.mapChatMessage(m)) };
+  }
+
+  /** DELETE /meeting/:id/chat — efface l’historique persistant du chat réunion. */
+  @Delete(':id/chat')
+  async clearMeetingChatHistory(
+    @Req() req: Request,
+    @Param('id') id: string,
+  ): Promise<{ ok: true; deleted: number }> {
+    const meeting = await this.prisma.meeting.findUnique({ where: { id }, select: { id: true, userId: true } });
+    if (!meeting) throw new NotFoundException(`Réunion introuvable : ${id}`);
+    assertMeetingVisibleToRequester(req, meeting.userId);
+    const chatUserId = this.resolveChatUserId(req, meeting.userId);
+    const res = await this.prisma.meetingChatMessage.deleteMany({
+      where: { meetingId: id, userId: chatUserId },
+    });
+    return { ok: true, deleted: res.count };
+  }
+
   /** POST /meeting/:id/chat — assistant Q/R sur le contenu IA de la réunion. */
   @Post(':id/chat')
   async meetingChat(
     @Req() req: Request,
     @Param('id') id: string,
     @Body() body: MeetingChatDto,
-  ): Promise<{ reply: string; model_used?: string }> {
+  ): Promise<{
+    reply: string;
+    model_used?: string;
+    sources?: { id: string; score?: number; preview: string }[];
+    retrieval_used?: boolean;
+    user_message?: PersistedChatMessage;
+    assistant_message?: PersistedChatMessage;
+  }> {
     const meeting = await this.prisma.meeting.findUnique({ where: { id } });
     if (!meeting) throw new NotFoundException(`Réunion introuvable : ${id}`);
     assertMeetingVisibleToRequester(req, meeting.userId);
@@ -234,7 +316,28 @@ export class MeetingController {
 
     const langRaw = (meeting.detectedLanguage ?? meeting.lang ?? 'fr').toLowerCase();
     const lang = ['fr', 'en', 'ar'].includes(langRaw) ? langRaw : 'fr';
-    const history = capMeetingChatHistory(body.history);
+    const chatUserId = this.resolveChatUserId(req, meeting.userId);
+    const savedRecent = await this.prisma.meetingChatMessage.findMany({
+      where: { meetingId: id, userId: chatUserId, role: { in: ['user', 'assistant'] } },
+      orderBy: { createdAt: 'desc' },
+      take: 12,
+    });
+    const savedHistory = savedRecent
+      .slice()
+      .reverse()
+      .map((m) => ({
+        role: m.role === 'assistant' ? 'assistant' as const : 'user' as const,
+        content: m.content,
+      }));
+    const history = capMeetingChatHistory(savedHistory.length ? savedHistory : body.history);
+    const userMessage = await this.prisma.meetingChatMessage.create({
+      data: {
+        meetingId: id,
+        userId: chatUserId,
+        role: 'user',
+        content: msg,
+      },
+    });
 
     const out = await this.aiService.runMeetingChat({
       message: msg,
@@ -249,7 +352,25 @@ export class MeetingController {
     if (!out.ok || !(out.reply ?? '').trim()) {
       throw new BadGatewayException(out.error || 'Réponse IA invalide depuis le service IA');
     }
-    return { reply: (out.reply ?? '').trim(), model_used: out.model_used };
+    const assistantMessage = await this.prisma.meetingChatMessage.create({
+      data: {
+        meetingId: id,
+        userId: chatUserId,
+        role: 'assistant',
+        content: (out.reply ?? '').trim(),
+        modelUsed: out.model_used ?? null,
+        sources: (out.sources ?? []) as Prisma.InputJsonValue,
+        retrievalUsed: out.retrieval_used ?? null,
+      },
+    });
+    return {
+      reply: (out.reply ?? '').trim(),
+      model_used: out.model_used,
+      sources: out.sources ?? [],
+      retrieval_used: out.retrieval_used ?? false,
+      user_message: this.mapChatMessage(userMessage),
+      assistant_message: this.mapChatMessage(assistantMessage),
+    };
   }
 
   @Post()

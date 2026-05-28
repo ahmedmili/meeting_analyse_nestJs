@@ -133,6 +133,8 @@ export interface MeetingChatResponse {
   ok: boolean;
   reply?: string;
   model_used?: string;
+  sources?: { id: string; score?: number; preview: string }[];
+  retrieval_used?: boolean;
   error?: string;
 }
 
