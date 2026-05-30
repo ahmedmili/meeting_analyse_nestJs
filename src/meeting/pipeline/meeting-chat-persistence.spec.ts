@@ -46,7 +46,10 @@ describe('MeetingController persistent chat', () => {
       }),
       ...(overrides?.ai ?? {}),
     } as any;
-    const controller = new MeetingController(ai, prisma, {} as any, {} as any);
+    const meetingAccess = {
+      getVisibleMeeting: jest.fn().mockImplementation(async () => meeting),
+    };
+    const controller = new MeetingController(ai, prisma, {} as any, {} as any, meetingAccess as any);
     return { controller, prisma, ai, chat };
   }
 

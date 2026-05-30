@@ -33,7 +33,7 @@ import {
 } from './meeting-pipeline-helpers.util';
 import { MeetingIngestService } from './meeting-ingest.service';
 import { buildSpeakerListsFromSpeakerInfo } from './meeting-speaker-enrichment.util';
-import { assertMeetingVisibleToRequester, MEETING_STORAGE_DIR } from '../shared';
+import { MeetingAccessService, MEETING_STORAGE_DIR } from '../shared';
 import type { SpeakerInfo } from '../../ai/ai.service';
 import { MeetingProgressService } from '../progress/meeting-progress.service';
 import { CreateMeetingDto, MeetingChatDto } from './dto/meeting.dto';
@@ -59,6 +59,7 @@ export class MeetingController {
     private readonly prisma: PrismaService,
     private readonly meetingIngest: MeetingIngestService,
     private readonly meetingProgress: MeetingProgressService,
+    private readonly meetingAccess: MeetingAccessService,
   ) {}
 
   private resolveCreateUserId(req: Request, bodyUserId: string | undefined): string {
@@ -160,20 +161,14 @@ export class MeetingController {
   /** GET /meeting/:id — détails complets d'une réunion (résultats IA inclus). */
   @Get(':id')
   async getMeetingById(@Req() req: Request, @Param('id') id: string) {
-    const meeting = await this.prisma.meeting.findUnique({ where: { id } });
-    if (!meeting) throw new NotFoundException(`Réunion introuvable : ${id}`);
-    assertMeetingVisibleToRequester(req, meeting.userId);
+    const meeting = await this.meetingAccess.getVisibleMeeting(req, id);
     return this.mapMeetingResponse(meeting);
   }
 
   /** DELETE /meeting/:id — supprime une réunion et son audio stocké (si présent). */
   @Delete(':id')
   async deleteMeeting(@Req() req: Request, @Param('id') id: string) {
-    const meeting = await this.prisma.meeting.findUnique({ where: { id } });
-    if (!meeting) {
-      throw new NotFoundException(`Réunion introuvable : ${id}`);
-    }
-    assertMeetingVisibleToRequester(req, meeting.userId);
+    const meeting = await this.meetingAccess.getVisibleMeeting(req, id);
 
     const fileName = (meeting.file ?? '').trim();
     if (fileName) {
@@ -198,9 +193,7 @@ export class MeetingController {
     @Param('id') id: string,
     @Query('force') force?: string,
   ) {
-    const existing = await this.prisma.meeting.findUnique({ where: { id } });
-    if (!existing) throw new NotFoundException(`Réunion introuvable : ${id}`);
-    assertMeetingVisibleToRequester(req, existing.userId);
+    const existing = await this.meetingAccess.getVisibleMeeting(req, id);
 
     if (!existing.file) throw new BadRequestException('Aucun audio disponible');
 
@@ -223,6 +216,10 @@ export class MeetingController {
     }
 
     const runId = this.meetingIngest.startReprocessRun(id);
+    this.meetingProgress.emit(id, {
+      step: 'queued',
+      message: 'Retraitement lancé — préparation du pipeline IA…',
+    });
     void this.meetingIngest.reprocessFromStoredAudio(id, runId).catch((error: unknown) => {
       const msg = error instanceof Error ? error.message : String(error);
       console.error(`[MeetingController] Background reprocess failed for ${id}:`, msg);
@@ -243,9 +240,11 @@ export class MeetingController {
     @Req() req: Request,
     @Param('id') id: string,
   ): Promise<{ messages: PersistedChatMessage[] }> {
-    const meeting = await this.prisma.meeting.findUnique({ where: { id }, select: { id: true, userId: true } });
-    if (!meeting) throw new NotFoundException(`Réunion introuvable : ${id}`);
-    assertMeetingVisibleToRequester(req, meeting.userId);
+    const meeting = await this.meetingAccess.getVisibleMeeting<{ id: string; userId: string | null }>(
+      req,
+      id,
+      { select: { id: true, userId: true } },
+    );
     const chatUserId = this.resolveChatUserId(req, meeting.userId);
     const messages = await this.prisma.meetingChatMessage.findMany({
       where: { meetingId: id, userId: chatUserId },
@@ -261,9 +260,11 @@ export class MeetingController {
     @Req() req: Request,
     @Param('id') id: string,
   ): Promise<{ ok: true; deleted: number }> {
-    const meeting = await this.prisma.meeting.findUnique({ where: { id }, select: { id: true, userId: true } });
-    if (!meeting) throw new NotFoundException(`Réunion introuvable : ${id}`);
-    assertMeetingVisibleToRequester(req, meeting.userId);
+    const meeting = await this.meetingAccess.getVisibleMeeting<{ id: string; userId: string | null }>(
+      req,
+      id,
+      { select: { id: true, userId: true } },
+    );
     const chatUserId = this.resolveChatUserId(req, meeting.userId);
     const res = await this.prisma.meetingChatMessage.deleteMany({
       where: { meetingId: id, userId: chatUserId },
@@ -285,9 +286,7 @@ export class MeetingController {
     user_message?: PersistedChatMessage;
     assistant_message?: PersistedChatMessage;
   }> {
-    const meeting = await this.prisma.meeting.findUnique({ where: { id } });
-    if (!meeting) throw new NotFoundException(`Réunion introuvable : ${id}`);
-    assertMeetingVisibleToRequester(req, meeting.userId);
+    const meeting = await this.meetingAccess.getVisibleMeeting(req, id);
 
     const msg = (body?.message ?? '').trim();
     if (!msg) throw new BadRequestException('message requis');

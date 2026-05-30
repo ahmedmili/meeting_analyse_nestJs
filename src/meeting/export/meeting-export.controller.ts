@@ -17,9 +17,7 @@ import { existsSync } from 'fs';
 import { basename, join } from 'path';
 import { ClerkAuthGuard } from '../../auth/clerk-auth.guard';
 import { PdfService } from '../../pdf/pdf.service';
-import { PrismaService } from '../../prisma/prisma.service';
 import {
-  assertMeetingVisibleToRequester,
   buildMeetingExportText,
   convertWavForDownload,
   ffmpegOutputExt,
@@ -27,6 +25,7 @@ import {
   MEETING_STORAGE_DIR,
   normalizeAudioDownloadFormat,
 } from '../shared';
+import { MeetingAccessService } from '../shared';
 
 @UseGuards(ClerkAuthGuard)
 @Controller(['meeting', 'meetings'])
@@ -34,7 +33,7 @@ export class MeetingExportController {
   private readonly logger = new Logger(MeetingExportController.name);
 
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly meetingAccess: MeetingAccessService,
     private readonly pdfService: PdfService,
   ) {}
 
@@ -46,9 +45,7 @@ export class MeetingExportController {
     @Res({ passthrough: true }) res: Response,
   ): Promise<StreamableFile> {
     try {
-      const meeting = await this.prisma.meeting.findUnique({ where: { id } });
-      if (!meeting) throw new NotFoundException(`Réunion introuvable : ${id}`);
-      assertMeetingVisibleToRequester(req, meeting.userId);
+      const meeting = await this.meetingAccess.getVisibleMeeting(req, id);
 
       const buffer = await this.pdfService.generateMeetingPdf(meeting as Record<string, unknown>);
       const safeName = (meeting.title ?? id).replace(/[^a-zA-Z0-9_\- ]/g, '').trim().replace(/ /g, '_') || id;
@@ -73,9 +70,7 @@ export class MeetingExportController {
     id: string,
     res: Response,
   ): Promise<StreamableFile> {
-    const meeting = await this.prisma.meeting.findUnique({ where: { id } });
-    if (!meeting) throw new NotFoundException(`Réunion introuvable : ${id}`);
-    assertMeetingVisibleToRequester(req, meeting.userId);
+    const meeting = await this.meetingAccess.getVisibleMeeting(req, id);
     const { txt } = buildMeetingExportText(meeting as Record<string, unknown>);
     const safeName = (meeting.title ?? id).replace(/[^a-zA-Z0-9_\- ]/g, '').trim().replace(/ /g, '_') || id;
     res.set({
@@ -118,9 +113,7 @@ export class MeetingExportController {
     id: string,
     res: Response,
   ): Promise<StreamableFile> {
-    const meeting = await this.prisma.meeting.findUnique({ where: { id } });
-    if (!meeting) throw new NotFoundException(`Réunion introuvable : ${id}`);
-    assertMeetingVisibleToRequester(req, meeting.userId);
+    const meeting = await this.meetingAccess.getVisibleMeeting(req, id);
     const { md } = buildMeetingExportText(meeting as Record<string, unknown>);
     const safeName = (meeting.title ?? id).replace(/[^a-zA-Z0-9_\- ]/g, '').trim().replace(/ /g, '_') || id;
     res.set({
@@ -166,12 +159,13 @@ export class MeetingExportController {
     @Query('format') formatQuery: string | undefined,
     @Res({ passthrough: true }) res: Response,
   ): Promise<StreamableFile> {
-    const meeting = await this.prisma.meeting.findUnique({
-      where: { id },
+    const meeting = await this.meetingAccess.getVisibleMeeting<{
+      file: string | null;
+      title: string | null;
+      userId: string | null;
+    }>(req, id, {
       select: { file: true, title: true, userId: true },
     });
-    if (!meeting) throw new NotFoundException(`Réunion introuvable : ${id}`);
-    assertMeetingVisibleToRequester(req, meeting.userId);
     const raw = (meeting.file ?? '').trim();
     if (!raw) throw new NotFoundException('Aucun fichier audio pour cette réunion');
 

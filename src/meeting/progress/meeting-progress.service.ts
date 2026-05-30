@@ -15,10 +15,11 @@ export class MeetingProgressService {
   stream(meetingId: string): Observable<MeetingProgressEvent> {
     const subject = this.getOrCreate(meetingId);
     const last = this.lastEvents.get(meetingId);
-    if (last) {
-      return concat(of({ ...last }), subject.asObservable());
-    }
-    return subject.asObservable();
+    const initial: MeetingProgressEvent = last ?? {
+      step: 'waiting',
+      message: 'En attente du pipeline IA…',
+    };
+    return concat(of({ ...initial }), subject.asObservable());
   }
 
   getLastEvent(meetingId: string): MeetingProgressEvent | null {

@@ -1,24 +1,5 @@
 import type { SpeakerInfo, SpeakerVoiceEmbeddingPipeline, SummarizeResponse } from '../../ai/ai.service';
 
-const SUMMARY_STUB_MARKERS = [
-  'disabled_temporarily',
-  'Synthèse IA temporairement désactivée',
-  'Synthèse IA indisponible',
-];
-
-/** True si le résumé stocké est l’ancien stub ou un repli d’échec minimal. */
-export function isStubOrFallbackSummary(summary: unknown): boolean {
-  const s = summary as Record<string, unknown> | null;
-  if (!s || typeof s !== 'object') return true;
-  const model = String(s.model ?? '').toLowerCase();
-  if (model === 'disabled_temporarily' || model.endsWith('_fallback')) return true;
-  const kp = s.key_points;
-  if (Array.isArray(kp) && kp.some((p) => SUMMARY_STUB_MARKERS.some((m) => String(p).includes(m)))) {
-    return true;
-  }
-  return false;
-}
-
 /** Corps résumé pour l’ingest : Python /summarize ou repli transcript (TF-IDF-style). */
 export function resolveIngestSummaryBody(
   transcript: string,
@@ -151,11 +132,6 @@ export function buildSummaryTemplate(
     context:     summaryBody.context    || '',
     key_points:  summaryBody.key_points || [],
   };
-}
-
-export function maxVadEndSeconds(vadSegments: { start_s: number; end_s: number }[] | undefined): number {
-  if (!vadSegments || vadSegments.length === 0) return 0;
-  return vadSegments.reduce((max, seg) => Math.max(max, seg.end_s || 0), 0);
 }
 
 export function elapsedMs(startMs: number): number {

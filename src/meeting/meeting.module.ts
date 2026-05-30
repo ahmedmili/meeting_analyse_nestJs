@@ -4,12 +4,22 @@ import { ClerkAuthGuard } from '../auth/clerk-auth.guard';
 import { PdfModule } from '../pdf/pdf.module';
 import { MeetingExportController } from './export';
 import { MeetingsController } from './list';
-import { MeetingController, MeetingIngestService } from './pipeline';
+import {
+  MeetingArtifactService,
+  MeetingAiPipelineService,
+  MeetingController,
+  MeetingIngestQueueService,
+  MeetingIngestService,
+  MeetingPersistenceService,
+  MeetingPipelineLogger,
+  MeetingReprocessService,
+} from './pipeline';
 import {
   MeetingProgressController,
   MeetingProgressService,
   MeetingProgressTokenService,
 } from './progress';
+import { MeetingAccessService } from './shared';
 
 @Module({
   imports: [AiModule, PdfModule],  // PrismaModule est @Global() → injecté automatiquement
@@ -19,6 +29,18 @@ import {
     MeetingProgressController,
     MeetingsController,
   ],
-  providers: [MeetingIngestService, MeetingProgressService, MeetingProgressTokenService, ClerkAuthGuard],
+  providers: [
+    MeetingIngestService,
+    MeetingArtifactService,
+    MeetingAiPipelineService,
+    MeetingIngestQueueService,
+    MeetingPersistenceService,
+    MeetingPipelineLogger,
+    MeetingReprocessService,
+    MeetingAccessService,
+    MeetingProgressService,
+    MeetingProgressTokenService,
+    ClerkAuthGuard,
+  ],
 })
 export class MeetingModule {}

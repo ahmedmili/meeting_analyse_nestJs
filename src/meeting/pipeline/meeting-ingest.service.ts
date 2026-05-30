@@ -1,7 +1,7 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { existsSync } from 'fs';
 import { readFile, writeFile } from 'fs/promises';
-import { basename, join, resolve } from 'path';
+import { basename, join } from 'path';
 import { AiService } from '../../ai/ai.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { MeetingProgressService } from '../progress/meeting-progress.service';
@@ -9,11 +9,8 @@ import {
   buildSummaryTemplate,
   elapsedMs,
   resolveIngestSummaryBody,
-  resolvePersistedMeetingLang,
   resolveStructuredLanguage,
   resolveWhisperxLanguage,
-  resolveWhisperxSpeakerOpts,
-  retryAsync,
 } from './meeting-pipeline-helpers.util';
 import { enrichSpeakersAfterDiarization } from './meeting-speaker-enrichment.util';
 import {
@@ -23,6 +20,12 @@ import {
   whisperxToDiarizationSegments,
 } from './whisperx-pipeline-mapper.util';
 import { convertAnyAudioToWav, ensureMeetingStorageDir, MEETING_STORAGE_DIR } from '../shared';
+import { MeetingIngestQueueService } from './meeting-ingest-queue.service';
+import { MeetingPersistenceService } from './meeting-persistence.service';
+import { MeetingPipelineLogger } from './meeting-pipeline-logger.service';
+import { MeetingArtifactService } from './meeting-artifact.service';
+import { MeetingAiPipelineService } from './meeting-ai-pipeline.service';
+import { MeetingReprocessService } from './meeting-reprocess.service';
 
 function sanitizeAsrText(text: string): string {
   return String(text ?? '')
@@ -51,17 +54,16 @@ export class MeetingIngestService {
   private static readonly AI_RETRIES = 1;
   /** Summarize/structured: no retry — model load timeouts would double wait on single-worker Python. */
   private static readonly AI_LIGHT_RETRIES = 0;
-  private static readonly MAX_CONCURRENT_INGEST =
-    Number.parseInt(process.env.MEETING_INGEST_CONCURRENCY ?? '2', 10) || 2;
-  private static readonly QUEUE_WAIT_TIMEOUT_MS =
-    Number.parseInt(process.env.MEETING_INGEST_QUEUE_TIMEOUT_MS ?? '180000', 10) || 180000;
-  private readonly logger = new Logger(MeetingIngestService.name);
-  private readonly activeReprocessRuns = new Map<string, string>();
-
   constructor(
     private readonly aiService: AiService,
     private readonly prisma: PrismaService,
     private readonly meetingProgress: MeetingProgressService,
+    private readonly queueService: MeetingIngestQueueService,
+    private readonly persistence: MeetingPersistenceService,
+    private readonly pipelineLogger: MeetingPipelineLogger,
+    private readonly artifactService: MeetingArtifactService,
+    private readonly aiPipeline: MeetingAiPipelineService,
+    private readonly reprocessRuns: MeetingReprocessService,
   ) {}
 
   private logStructured(
@@ -70,83 +72,31 @@ export class MeetingIngestService {
     meetingId: string,
     extra: Record<string, unknown> = {},
   ): void {
-    const payload = {
-      ts: new Date().toISOString(),
-      event,
-      meeting_id: meetingId,
-      ...extra,
-    };
-    const line = JSON.stringify(payload);
-    if (level === 'error') this.logger.error(line);
-    else if (level === 'warn') this.logger.warn(line);
-    else this.logger.log(line);
-  }
-
-  private async sleep(ms: number): Promise<void> {
-    await new Promise((resolve) => setTimeout(resolve, ms));
+    this.pipelineLogger.structured(level, event, meetingId, extra);
   }
 
   startReprocessRun(meetingId: string): string {
-    const runId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-    this.activeReprocessRuns.set(meetingId, runId);
-    return runId;
+    return this.reprocessRuns.startRun(meetingId);
   }
 
   private isCurrentReprocessRun(meetingId: string, runId: string): boolean {
-    return this.activeReprocessRuns.get(meetingId) === runId;
+    return this.reprocessRuns.isCurrentRun(meetingId, runId);
   }
 
   private finishReprocessRun(meetingId: string, runId: string): void {
-    if (this.isCurrentReprocessRun(meetingId, runId)) {
-      this.activeReprocessRuns.delete(meetingId);
-    }
+    this.reprocessRuns.finishRun(meetingId, runId);
   }
 
   private async waitForProcessingCapacity(meetingId: string): Promise<void> {
-    const startedAt = Date.now();
-    while (Date.now() - startedAt < MeetingIngestService.QUEUE_WAIT_TIMEOUT_MS) {
-      const processing = await this.prisma.meeting.count({
-        where: { aiStatus: 'processing' },
-      });
-      if (processing <= MeetingIngestService.MAX_CONCURRENT_INGEST) {
-        return;
-      }
-      this.logStructured('warn', 'processing_capacity_wait', meetingId, {
-        processing,
-        max: MeetingIngestService.MAX_CONCURRENT_INGEST,
-      });
-      await this.sleep(750);
-    }
-    throw new Error('Processing queue timeout');
+    await this.queueService.waitForProcessingCapacity(meetingId);
   }
 
   private async acquireIngestSlot(meetingId: string): Promise<void> {
-    const startedAt = Date.now();
-    while (Date.now() - startedAt < MeetingIngestService.QUEUE_WAIT_TIMEOUT_MS) {
-      const processing = await this.prisma.meeting.count({
-        where: { aiStatus: 'processing' },
-      });
-      if (processing < MeetingIngestService.MAX_CONCURRENT_INGEST) {
-        const claim = await this.prisma.meeting.updateMany({
-          where: { id: meetingId, aiStatus: 'queued' },
-          data: { aiStatus: 'processing', aiCalled: true },
-        });
-        if (claim.count > 0) {
-          return;
-        }
-      }
-      await this.sleep(750);
-    }
-    throw new Error('Ingest queue timeout');
+    await this.queueService.acquireIngestSlot(meetingId);
   }
 
   private async markMeetingStatus(meetingId: string, aiStatus: string): Promise<void> {
-    await this.prisma.meeting
-      .update({
-        where: { id: meetingId },
-        data: { aiCalled: true, aiStatus },
-      })
-      .catch(() => undefined);
+    await this.persistence.markMeetingStatus(meetingId, aiStatus);
   }
 
   /**
@@ -154,76 +104,16 @@ export class MeetingIngestService {
    * sans texte, error si échec WhisperX / transcription vide.
    */
   private deriveIngestAiStatus(body: Record<string, unknown>): string {
-    const transcript = String(body['transcript'] ?? '').trim();
-    if (transcript.length > 0) {
-      return 'ok';
-    }
-    const aiCalled = body['ai_called'] === true;
-    if (!aiCalled) {
-      return String(body['ai_skip_reason'] ?? '').trim() ? 'skipped' : 'no_ai';
-    }
-    const hasArtifacts =
-      body['audioArtifacts'] != null ||
-      (Array.isArray(body['diarization_segments']) && body['diarization_segments'].length > 0);
-    const hasSpeakerInfo =
-      body['speaker_info'] != null &&
-      typeof body['speaker_info'] === 'object' &&
-      Object.keys(body['speaker_info'] as object).length > 0;
-    if (hasArtifacts || hasSpeakerInfo) {
-      return 'partial';
-    }
-    if (body['transcript_error']) {
-      return 'error';
-    }
-    return 'error';
+    return this.persistence.deriveIngestAiStatus(body);
   }
 
   /** Efface les champs IA en BDD uniquement si cette ingestion n’a pas produit de transcript. */
   private applyEmptyIaFieldsOnUpdate(updateData: Record<string, unknown>): void {
-    updateData['transcript'] = null;
-    updateData['diarizedTranscript'] = null;
-    updateData['diarizationSegments'] = null;
-    updateData['summary'] = null;
-    updateData['structured'] = null;
-  }
-
-  private isOverlapSeparationEnabled(): boolean {
-    const v = (process.env.OVERLAP_SEPARATION_ENABLED ?? '').toLowerCase();
-    return v === '1' || v === 'true' || v === 'yes';
-  }
-
-  private async updateMeetingAudioArtifactsPhase2(
-    meetingId: string,
-    storageDirAbs: string,
-    fullWavBasename: string,
-    diarizationSegments: unknown[],
-    overlapNeedsBranch: boolean,
-  ): Promise<void> {
-    const res = await this.aiService.runPhase2AudioArtifactsFromDisk({
-      meetingId,
-      storageDirAbs,
-      fullWavBasename,
-      diarizationSegments,
-      overlapNeedsBranch,
-    });
-    if (res?.ok && res.manifest) {
-      await this.prisma.meeting
-        .update({
-          where: { id: meetingId },
-          data: { audioArtifacts: res.manifest as object },
-        })
-        .catch(() => undefined);
-      this.logStructured('log', 'audio_artifacts_phase2_done', meetingId, {});
-    } else {
-      this.logStructured('warn', 'audio_artifacts_phase2_skip', meetingId, {
-        error: res?.error ?? 'unknown',
-      });
-    }
+    this.persistence.applyEmptyIaFieldsOnUpdate(updateData);
   }
 
   /**
-   * Phase 1 clips + manifest; prepares Phase 2 follow-up when env allows.
-   * Used by ingest and POST …/reprocess.
+   * Phase 1 clips + manifest. Used by ingest and POST …/reprocess.
    */
   async exportAudioArtifactsPhase1(
     meetingId: string,
@@ -232,80 +122,13 @@ export class MeetingIngestService {
     diarize: {
       ok?: boolean;
       diarization_segments?: unknown;
-      overlap?: { needs_overlap_branch?: boolean };
     } | null,
-  ): Promise<{
-    manifest: object | undefined;
-    phase2FollowUp: { segments: unknown[]; overlapNeedsBranch: boolean } | undefined;
-  }> {
-    if (
-      !diarize?.ok ||
-      !Array.isArray(diarize.diarization_segments) ||
-      diarize.diarization_segments.length === 0
-    ) {
-      return { manifest: undefined, phase2FollowUp: undefined };
-    }
-
-    const segments = diarize.diarization_segments;
-
-    const art = await retryAsync(
-      () =>
-        this.aiService.runExportAudioArtifacts({
-          wavBuffer,
-          filename: fullWavBasename,
-          meetingId,
-          storageDirAbs: resolve(MEETING_STORAGE_DIR),
-          fullWavBasename,
-          diarizationSegments: segments,
-          runPhase1: true,
-          runPhase2: false,
-          overlapNeedsBranch: diarize?.overlap?.needs_overlap_branch === true,
-        }),
-      MeetingIngestService.AI_RETRIES,
-      (attempt, error) => {
-        this.logStructured('warn', 'ai_retry', meetingId, {
-          stage: 'audio_artifacts_phase1',
-          attempt,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      },
-    );
-
-    if (art?.ok && art.manifest) {
-      let phase2FollowUp: { segments: unknown[]; overlapNeedsBranch: boolean } | undefined;
-      if (this.isOverlapSeparationEnabled()) {
-        phase2FollowUp = {
-          segments,
-          overlapNeedsBranch: true,
-        };
-      }
-      return { manifest: art.manifest as object, phase2FollowUp };
-    }
-    if (art && !art.ok) {
-      this.logStructured('warn', 'audio_artifacts_phase1_failed', meetingId, {
-        error: art.error ?? 'unknown',
-      });
-    }
-    return { manifest: undefined, phase2FollowUp: undefined };
-  }
-
-  /** Non-blocking Phase 2 separation after DB persist (ingest + reprocess). */
-  scheduleArtifactsPhase2Async(
-    meetingId: string,
-    fullWavBasename: string,
-    phase2FollowUp: { segments: unknown[]; overlapNeedsBranch: boolean } | undefined,
-  ): void {
-    if (!phase2FollowUp || !this.aiService.isAvailable()) return;
-    void this.updateMeetingAudioArtifactsPhase2(
+  ): Promise<{ manifest: object | undefined }> {
+    return this.artifactService.exportAudioArtifactsPhase1(
       meetingId,
-      resolve(MEETING_STORAGE_DIR),
+      wavBuffer,
       fullWavBasename,
-      phase2FollowUp.segments,
-      phase2FollowUp.overlapNeedsBranch,
-    ).catch((err: unknown) =>
-      this.logStructured('warn', 'audio_artifacts_phase2_async', meetingId, {
-        error: err instanceof Error ? err.message : String(err),
-      }),
+      diarize,
     );
   }
 
@@ -334,11 +157,7 @@ export class MeetingIngestService {
       ok?: boolean;
       error?: string;
     }>,
-  ): Promise<{
-    phase2FollowUp: { segments: unknown[]; overlapNeedsBranch: boolean } | undefined;
-    storedAudioArtifacts: object | undefined;
-  }> {
-    let phase2FollowUp: { segments: unknown[]; overlapNeedsBranch: boolean } | undefined;
+  ): Promise<{ storedAudioArtifacts: object | undefined }> {
     let storedAudioArtifacts: object | undefined;
 
     const parallelStart = Date.now();
@@ -350,32 +169,16 @@ export class MeetingIngestService {
         'Nous analysons les locuteurs et transcrivons chaque intervention (pipeline WhisperX)…',
     });
     // Sequential by default: parallel WhisperX + /diarize races on torch/torchvision (Windows).
-    const speakerOpts = resolveWhisperxSpeakerOpts(expectedSpeakers);
     const runWhisperx = () =>
-      retryAsync(
-        () =>
-          this.aiService.runWhisperxPipeline(wavBuffer, filename, whisperxLanguage, speakerOpts),
-        MeetingIngestService.AI_RETRIES,
-        (attempt, error) => {
-          this.logStructured('warn', 'ai_retry', meetingId, {
-            stage: 'whisperx_pipeline',
-            attempt,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        },
+      this.aiPipeline.runWhisperx(
+        meetingId,
+        wavBuffer,
+        filename,
+        whisperxLanguage,
+        expectedSpeakers,
       );
     const runDiarize = () =>
-      retryAsync(
-        () => this.aiService.runDiarize(wavBuffer, filename, expectedSpeakers),
-        MeetingIngestService.AI_RETRIES,
-        (attempt, error) => {
-          this.logStructured('warn', 'ai_retry', meetingId, {
-            stage: 'diarize_mfcc',
-            attempt,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        },
-      );
+      this.aiPipeline.runDiarize(meetingId, wavBuffer, filename, expectedSpeakers);
 
     const parallelWxDiarize =
       (process.env.PARALLEL_WHISPERX_DIARIZE ?? '').trim().toLowerCase() === 'true';
@@ -470,17 +273,15 @@ export class MeetingIngestService {
     if (whisperx?.ok && derivedDiarizationSegments.length > 0) {
       stageEvents.push({ stage: 'audio_artifacts_phase1', started_at_ms: Date.now() });
       const artStart = Date.now();
-      const { manifest, phase2FollowUp: p2 } = await this.exportAudioArtifactsPhase1(
+      const { manifest } = await this.exportAudioArtifactsPhase1(
         meetingId,
         wavBuffer,
         filename,
         {
           ok: true,
           diarization_segments: derivedDiarizationSegments,
-          overlap: undefined,
         },
       );
-      phase2FollowUp = p2;
       timingsMs.audio_artifacts_phase1 = elapsedMs(artStart);
       const artEv = stageEvents[stageEvents.length - 1];
       artEv.ended_at_ms = Date.now();
@@ -526,7 +327,7 @@ export class MeetingIngestService {
           message: 'Nous rédigeons le résumé et les points clés…',
         });
         const sumEv = stageEvents.find((e) => e.stage === 'summarize');
-        const summarize = await this.aiService.runSummarize(transcriptText, structuredLang);
+        const summarize = await this.aiPipeline.runSummarize(transcriptText, structuredLang);
         if (sumEv) {
           sumEv.ended_at_ms = Date.now();
           sumEv.ok = !!summarize?.ok;
@@ -535,17 +336,7 @@ export class MeetingIngestService {
           step: 'highlights',
           message: 'Nous repérons les points importants, les actions à suivre et les décisions…',
         });
-        const structured = await retryAsync(
-          () => this.aiService.runStructured(transcriptText, structuredLang),
-          MeetingIngestService.AI_LIGHT_RETRIES,
-          (attempt, error) => {
-            this.logStructured('warn', 'ai_retry', meetingId, {
-              stage: 'structured',
-              attempt,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          },
-        );
+        const structured = await this.aiPipeline.runStructured(meetingId, transcriptText, structuredLang);
         timingsMs.summarize_structured = elapsedMs(summarizeStartMs);
         const structEv = stageEvents.find((e) => e.stage === 'structured');
         if (structEv) {
@@ -587,7 +378,7 @@ export class MeetingIngestService {
       transcribeEv.ok = false;
     }
 
-    return { phase2FollowUp, storedAudioArtifacts };
+    return { storedAudioArtifacts };
   }
 
   /**
@@ -611,7 +402,6 @@ export class MeetingIngestService {
     const requestStartMs = Date.now();
     const timingsMs: Record<string, number> = {};
     let storedAudioArtifacts: object | undefined;
-    let phase2FollowUp: { segments: unknown[]; overlapNeedsBranch: boolean } | undefined;
     try {
       await this.markMeetingStatus(clientMeetingId, 'queued');
       await this.acquireIngestSlot(clientMeetingId);
@@ -656,8 +446,8 @@ export class MeetingIngestService {
 
       const extLower = ext.toLowerCase();
       const aiSupportedExt = ['.wav', '.webm', '.mp3', '.ogg', '.m4a', '.flac', '.mp4'];
-      if (this.aiService.isAvailable() && aiSupportedExt.includes(extLower)) {
-        const aiHealthy = await this.aiService.checkHealth();
+      if (this.aiPipeline.isAvailable() && aiSupportedExt.includes(extLower)) {
+        const aiHealthy = await this.aiPipeline.checkHealth();
         if (!aiHealthy) {
           this.logStructured('warn', 'ai_health_unreachable', meetingId, {
             hint: 'POST /health failed; pipeline may still be attempted',
@@ -678,7 +468,6 @@ export class MeetingIngestService {
           timingsMs,
           stageEvents,
         );
-        phase2FollowUp = up.phase2FollowUp;
         storedAudioArtifacts = up.storedAudioArtifacts;
         if (storedAudioArtifacts !== undefined) {
           body.audioArtifacts = storedAudioArtifacts;
@@ -686,7 +475,7 @@ export class MeetingIngestService {
         body.ai_status = this.deriveIngestAiStatus(body);
       } else {
         body.ai_called = false;
-        body.ai_skip_reason = !this.aiService.isAvailable()
+        body.ai_skip_reason = !this.aiPipeline.isAvailable()
           ? 'AI_SERVICE_URL not set'
           : `format ${ext} not supported for AI (use wav, webm, mp3, ogg, m4a)`;
         body.ai_status = this.deriveIngestAiStatus(body);
@@ -698,76 +487,20 @@ export class MeetingIngestService {
         message: 'Nous enregistrons la réunion et le compte-rendu dans votre espace…',
       });
       try {
-        const dbStartMs = Date.now();
-        const persistedLang = resolvePersistedMeetingLang(
+        const finalAiStatus = await this.persistence.persistIngestResult({
+          meetingId,
+          filename,
+          meetingDate,
+          effectiveUserId,
+          categoryId,
+          effectiveSummaryModel,
           lang,
-          body.detected_language as string | undefined,
-        );
-        const createData: any = {
-          id:                          meetingId,
-          title:                       (body.title as string) ?? '',
-          file:                        filename,
-          participants:                String(body.participants ?? ''),
-          lang:                        persistedLang,
-          meetingDate:                 meetingDate,
-          userId:                      effectiveUserId,
-          categoryId:                  categoryId,
-          summaryModel:                effectiveSummaryModel,
-          transcript:                  (body.transcript as string | undefined),
-          detectedLanguage:            (body.detected_language as string | undefined),
-          transcriptProcessingSeconds: (body.transcript_processing_seconds as number | undefined),
-          diarizedTranscript:          (body.diarized_transcript as object | undefined),
-          diarizationSegments:         (body.diarization_segments as object | undefined),
-          summary:                     (body.summary as object | undefined),
-          structured:                  (body.structured as object | undefined),
-          aiCalled:                    (body.ai_called as boolean | undefined),
-          aiStatus:                    (body.ai_status as string | undefined),
-        };
-        const updateData: any = {
-          title:                       (body.title as string) ?? undefined,
-          file:                        filename,
-          participants:                String(body.participants ?? ''),
-          lang:                        persistedLang,
-          meetingDate:                 meetingDate,
-          userId:                      effectiveUserId,
-          categoryId:                  categoryId,
-          summaryModel:                effectiveSummaryModel,
-          transcript:                  (body.transcript as string | undefined),
-          detectedLanguage:            (body.detected_language as string | undefined),
-          transcriptProcessingSeconds: (body.transcript_processing_seconds as number | undefined),
-          diarizedTranscript:          (body.diarized_transcript as object | undefined),
-          diarizationSegments:         (body.diarization_segments as object | undefined),
-          summary:                     (body.summary as object | undefined),
-          structured:                  (body.structured as object | undefined),
-          aiCalled:                    (body.ai_called as boolean | undefined),
-          aiStatus:                    (body.ai_status as string | undefined),
-        };
-        if (body.speaker_info !== undefined) {
-          createData.speakerInfo = body.speaker_info as object;
-          updateData.speakerInfo = body.speaker_info as object;
-        }
-        if (storedAudioArtifacts !== undefined) {
-          createData.audioArtifacts = storedAudioArtifacts;
-          updateData.audioArtifacts = storedAudioArtifacts;
-        }
-
-        const finalAiStatus = String(body.ai_status ?? 'error');
-        createData.aiStatus = finalAiStatus;
-        updateData.aiStatus = finalAiStatus;
-        if (finalAiStatus !== 'ok' && !String(body.transcript ?? '').trim()) {
-          this.applyEmptyIaFieldsOnUpdate(updateData);
-        }
-
-        await this.prisma.meeting.upsert({
-          where: { id: meetingId },
-          create: createData,
-          update: updateData,
+          body,
+          timingsMs,
+          stageEvents,
+          requestStartMs,
+          storedAudioArtifacts,
         });
-        timingsMs.db = elapsedMs(dbStartMs);
-        timingsMs.total = elapsedMs(requestStartMs);
-        stageEvents[stageEvents.length - 1].ended_at_ms = Date.now();
-        stageEvents[stageEvents.length - 1].ok = true;
-        body.processing_metrics = { timings_ms: timingsMs, stages: stageEvents };
         this.logStructured('log', 'meeting_saved', meetingId, {
           ai_called: body.ai_called ?? false,
           ai_status: finalAiStatus,
@@ -798,17 +531,14 @@ export class MeetingIngestService {
             done: true,
           });
         }
-
-        if (ingestSucceeded) {
-          this.scheduleArtifactsPhase2Async(meetingId, filename, phase2FollowUp);
-        } else if (finalAiStatus === 'partial' && phase2FollowUp) {
-          this.scheduleArtifactsPhase2Async(meetingId, filename, phase2FollowUp);
-        }
       } catch (e: unknown) {
         const msg = e instanceof Error ? e.message : String(e);
         const code = (e as any)?.code ?? '';
         const meta = (e as any)?.meta ?? {};
-        this.logger.error(`[DB] Sauvegarde échouée pour ${meetingId} — ${code} ${msg}`, (e as any)?.stack);
+        this.pipelineLogger.error(
+          `[DB] Sauvegarde échouée pour ${meetingId} — ${code} ${msg}`,
+          (e as any)?.stack,
+        );
         body.db_error = `${code} ${msg} ${JSON.stringify(meta)}`;
         timingsMs.total = elapsedMs(requestStartMs);
         stageEvents[stageEvents.length - 1].ended_at_ms = Date.now();
@@ -943,8 +673,6 @@ export class MeetingIngestService {
         where: { id: meetingId },
         data: updateData as object,
       });
-
-      this.scheduleArtifactsPhase2Async(meetingId, filename, up.phase2FollowUp);
 
       this.meetingProgress.emit(meetingId, {
         step: 'saved',

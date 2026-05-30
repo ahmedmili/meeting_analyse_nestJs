@@ -29,8 +29,7 @@ model Meeting {
   speakerInfo                Json?    @map("speaker_info")
   summary                     Json?
   structured                  Json?
-  vadSegments                 Json?    @map("vad_segments")
-  /// Phase 1/2 audio artifacts: paths, per-speaker clips, overlap stems (see Python manifest).
+  /// Phase 1 audio artifacts: per-speaker timeline clips + manifest (see Python manifest).
   audioArtifacts              Json?    @map("audio_artifacts")
   aiCalled                    Boolean? @default(false) @map("ai_called")
   aiStatus                    String?  @map("ai_status")

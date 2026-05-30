@@ -1,5 +1,11 @@
 export { MeetingController } from './meeting.controller';
+export { MeetingAiPipelineService } from './meeting-ai-pipeline.service';
+export { MeetingArtifactService } from './meeting-artifact.service';
+export { MeetingIngestQueueService } from './meeting-ingest-queue.service';
 export { MeetingIngestService } from './meeting-ingest.service';
 export type { MeetingIngestUploadParams } from './meeting-ingest.service';
+export { MeetingPersistenceService } from './meeting-persistence.service';
+export { MeetingPipelineLogger } from './meeting-pipeline-logger.service';
+export { MeetingReprocessService } from './meeting-reprocess.service';
 export { enrichSpeakersAfterDiarization } from './meeting-speaker-enrichment.util';
 export type { EnrichedSpeakersForPipeline, DiarizationResultLike } from './meeting-speaker-enrichment.util';

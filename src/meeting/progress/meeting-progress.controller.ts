@@ -13,8 +13,8 @@ import {
 import type { Request } from 'express';
 import { Public } from '../../auth/public.decorator';
 import { ClerkAuthGuard } from '../../auth/clerk-auth.guard';
-import { Observable } from 'rxjs';
-import { map } from 'rxjs/operators';
+import { Observable, interval, merge } from 'rxjs';
+import { filter, map } from 'rxjs/operators';
 import { MeetingProgressService } from './meeting-progress.service';
 import type { MeetingProgressEvent } from './meeting-progress.service';
 import { MeetingProgressTokenService } from './meeting-progress-token.service';
@@ -81,8 +81,27 @@ export class MeetingProgressController {
     @Query('t') token?: string,
   ): Observable<MessageEvent> {
     this.progressTokens.verify(id, token);
-    return this.meetingProgress.stream(id).pipe(
+
+    const events$ = this.meetingProgress.stream(id).pipe(
       map((event) => ({ data: JSON.stringify(event) }) as MessageEvent),
     );
+
+    // Keep-alive during long WhisperX runs (5–15 min without step changes).
+    const heartbeat$ = interval(25_000).pipe(
+      map(() => {
+        const last = this.meetingProgress.getLastEvent(id);
+        if (!last || last.done) return null;
+        return {
+          data: JSON.stringify({
+            step: last.step,
+            message: last.message,
+            heartbeat: true,
+          }),
+        } as MessageEvent;
+      }),
+      filter((event): event is MessageEvent => event !== null),
+    );
+
+    return merge(events$, heartbeat$);
   }
 }

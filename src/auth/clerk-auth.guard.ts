@@ -12,7 +12,8 @@ import { IS_PUBLIC_KEY } from './public.decorator';
 /**
  * If `CLERK_SECRET_KEY` is set, requires `Authorization: Bearer <session token>`
  * and sets `req.authUserId` (Clerk user id) after verification.
- * If `CLERK_SECRET_KEY` is unset, allows all traffic (dev / legacy).
+ * If `CLERK_SECRET_KEY` is unset, allows traffic only outside production unless
+ * `CLERK_AUTH_ALLOW_MISSING_SECRET=true` is explicitly configured.
  */
 @Injectable()
 export class ClerkAuthGuard implements CanActivate {
@@ -29,7 +30,10 @@ export class ClerkAuthGuard implements CanActivate {
 
     const secret = process.env.CLERK_SECRET_KEY?.trim();
     if (!secret) {
-      return true;
+      if (this.allowMissingSecret()) {
+        return true;
+      }
+      throw new UnauthorizedException('Authentication is not configured');
     }
 
     const req = context.switchToHttp().getRequest<Request & { authUserId?: string }>();
@@ -52,5 +56,16 @@ export class ClerkAuthGuard implements CanActivate {
       throw new UnauthorizedException('Invalid or expired token');
     }
     return true;
+  }
+
+  private allowMissingSecret(): boolean {
+    const explicit = (process.env.CLERK_AUTH_ALLOW_MISSING_SECRET ?? '').trim().toLowerCase();
+    if (explicit === 'true') {
+      return true;
+    }
+    if (explicit === 'false') {
+      return false;
+    }
+    return (process.env.NODE_ENV ?? '').trim().toLowerCase() !== 'production';
   }
 }

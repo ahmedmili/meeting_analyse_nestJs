@@ -4,7 +4,13 @@ import { AiService } from '../../ai/ai.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { MeetingProgressService } from '../progress/meeting-progress.service';
 import { MEETING_STORAGE_DIR } from '../shared';
+import { MeetingAiPipelineService } from './meeting-ai-pipeline.service';
+import { MeetingArtifactService } from './meeting-artifact.service';
+import { MeetingIngestQueueService } from './meeting-ingest-queue.service';
 import { MeetingIngestService } from './meeting-ingest.service';
+import { MeetingPersistenceService } from './meeting-persistence.service';
+import { MeetingPipelineLogger } from './meeting-pipeline-logger.service';
+import { MeetingReprocessService } from './meeting-reprocess.service';
 
 describe('MeetingIngestService reprocess lifecycle', () => {
   const meeting = {
@@ -42,6 +48,15 @@ describe('MeetingIngestService reprocess lifecycle', () => {
       {} as AiService,
       prisma as unknown as PrismaService,
       progress as unknown as MeetingProgressService,
+      new MeetingIngestQueueService(
+        prisma as unknown as PrismaService,
+        new MeetingPipelineLogger(),
+      ),
+      new MeetingPersistenceService(prisma as unknown as PrismaService),
+      new MeetingPipelineLogger(),
+      {} as unknown as MeetingArtifactService,
+      {} as MeetingAiPipelineService,
+      new MeetingReprocessService(),
     );
   });
 
@@ -94,7 +109,7 @@ describe('MeetingIngestService reprocess lifecycle', () => {
         } else {
           body.transcript = 'new transcript';
         }
-        return { phase2FollowUp: undefined, storedAudioArtifacts: undefined };
+        return { storedAudioArtifacts: undefined };
       },
     );
 

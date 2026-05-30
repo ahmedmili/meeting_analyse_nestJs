@@ -10,7 +10,7 @@ describe('MeetingProgressService', () => {
     svc.emit('m-test', { step: 'received', message: 'ok' });
     svc.emit('m-test', { step: 'saved', message: 'fini', done: true });
     sub.unsubscribe();
-    expect(steps).toEqual(['received', 'saved']);
+    expect(steps).toEqual(['waiting', 'received', 'saved']);
   });
 
   it('isole les flux par meetingId', () => {
@@ -22,8 +22,8 @@ describe('MeetingProgressService', () => {
     svc.emit('id-a', { step: 'x', message: '' });
     svc.emit('id-b', { step: 'y', message: '', done: true });
     svc.emit('id-a', { step: 'z', message: '', done: true });
-    expect(a).toEqual(['x', 'z']);
-    expect(b).toEqual(['y']);
+    expect(a).toEqual(['waiting', 'x', 'z']);
+    expect(b).toEqual(['waiting', 'y']);
   });
 
   it('rejoue le dernier événement aux nouveaux abonnés SSE', () => {

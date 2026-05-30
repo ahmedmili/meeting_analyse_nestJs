@@ -376,7 +376,7 @@ export class AiService {
   }
 
   /**
-   * Phase 1 (+ optional Phase 2) audio artifacts: per-speaker clips and manifest on disk.
+   * Phase 1 audio artifacts: per-speaker clips and manifest on disk.
    * POST /api/audio-artifacts/export
    */
   async runExportAudioArtifacts(params: {
@@ -387,8 +387,6 @@ export class AiService {
     fullWavBasename: string;
     diarizationSegments: unknown[];
     runPhase1: boolean;
-    runPhase2: boolean;
-    overlapNeedsBranch: boolean;
   }): Promise<AudioArtifactsExportResponse | null> {
     if (!this.baseUrl) return null;
     const url = `${this.baseUrl}/api/audio-artifacts/export`;
@@ -401,8 +399,6 @@ export class AiService {
       form.append('full_wav_basename', params.fullWavBasename);
       form.append('diarization_segments_json', JSON.stringify(params.diarizationSegments));
       form.append('run_phase1', params.runPhase1 ? 'true' : 'false');
-      form.append('run_phase2', params.runPhase2 ? 'true' : 'false');
-      form.append('overlap_needs_branch', params.overlapNeedsBranch ? 'true' : 'false');
       return await this._requestJson<AudioArtifactsExportResponse>(
         url,
         { method: 'POST', body: form },
@@ -411,42 +407,6 @@ export class AiService {
     } catch (e) {
       const err = e instanceof Error ? e.message : String(e);
       console.log('[AI] export audio artifacts exception:', err);
-      return { ok: false, error: err };
-    }
-  }
-
-  /**
-   * Phase 2 only: reads WAV from disk on the Python side (no re-upload).
-   * POST /api/audio-artifacts/phase2-from-disk
-   */
-  async runPhase2AudioArtifactsFromDisk(params: {
-    meetingId: string;
-    storageDirAbs: string;
-    fullWavBasename: string;
-    diarizationSegments: unknown[];
-    overlapNeedsBranch: boolean;
-  }): Promise<AudioArtifactsExportResponse | null> {
-    if (!this.baseUrl) return null;
-    const url = `${this.baseUrl}/api/audio-artifacts/phase2-from-disk`;
-    const body = new URLSearchParams();
-    body.set('meeting_id', params.meetingId);
-    body.set('storage_dir', params.storageDirAbs);
-    body.set('full_wav_basename', params.fullWavBasename);
-    body.set('diarization_segments_json', JSON.stringify(params.diarizationSegments));
-    body.set('overlap_needs_branch', params.overlapNeedsBranch ? 'true' : 'false');
-    try {
-      return await this._requestJson<AudioArtifactsExportResponse>(
-        url,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: body.toString(),
-        },
-        'artifacts',
-      );
-    } catch (e) {
-      const err = e instanceof Error ? e.message : String(e);
-      console.log('[AI] phase2 audio artifacts exception:', err);
       return { ok: false, error: err };
     }
   }

@@ -2,7 +2,6 @@ import {
   buildMeetingChatContextBlock,
   buildTranscriptExcerptForChat,
   capMeetingChatHistory,
-  isStubOrFallbackSummary,
   resolveIngestSummaryBody,
 } from './meeting-pipeline-helpers.util';
 
@@ -30,26 +29,6 @@ describe('meeting-pipeline-helpers', () => {
       expect(body.context.length).toBeLessThanOrEqual(2001);
       expect(body.key_points[0]).toContain('Synthèse IA indisponible');
       expect(body.key_points[0]).toContain('timeout');
-    });
-  });
-
-  describe('isStubOrFallbackSummary', () => {
-    it('detects disabled_temporarily stub', () => {
-      expect(
-        isStubOrFallbackSummary({
-          model: 'disabled_temporarily',
-          key_points: ['Synthèse IA temporairement désactivée'],
-        }),
-      ).toBe(true);
-    });
-
-    it('returns false for real Ollama summary', () => {
-      expect(
-        isStubOrFallbackSummary({
-          model: 'ollama:llama3.2',
-          key_points: ['Point A'],
-        }),
-      ).toBe(false);
     });
   });
 

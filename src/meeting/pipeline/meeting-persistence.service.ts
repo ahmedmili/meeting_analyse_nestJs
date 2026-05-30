@@ -1,0 +1,159 @@
+import { Injectable } from '@nestjs/common';
+import { PrismaService } from '../../prisma/prisma.service';
+import { elapsedMs, resolvePersistedMeetingLang } from './meeting-pipeline-helpers.util';
+
+export type MeetingStageEvent = {
+  stage: string;
+  started_at_ms: number;
+  ended_at_ms?: number;
+  ok?: boolean;
+  error?: string;
+};
+
+export type PersistIngestParams = {
+  meetingId: string;
+  filename: string;
+  meetingDate: string;
+  effectiveUserId: string;
+  categoryId: string;
+  effectiveSummaryModel: string;
+  lang: string;
+  body: Record<string, unknown>;
+  timingsMs: Record<string, number>;
+  stageEvents: MeetingStageEvent[];
+  requestStartMs: number;
+  storedAudioArtifacts?: object;
+};
+
+@Injectable()
+export class MeetingPersistenceService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async markMeetingStatus(meetingId: string, aiStatus: string): Promise<void> {
+    await this.prisma.meeting
+      .update({
+        where: { id: meetingId },
+        data: { aiCalled: true, aiStatus },
+      })
+      .catch(() => undefined);
+  }
+
+  deriveIngestAiStatus(body: Record<string, unknown>): string {
+    const transcript = String(body['transcript'] ?? '').trim();
+    if (transcript.length > 0) {
+      return 'ok';
+    }
+    const aiCalled = body['ai_called'] === true;
+    if (!aiCalled) {
+      return String(body['ai_skip_reason'] ?? '').trim() ? 'skipped' : 'no_ai';
+    }
+    const hasArtifacts =
+      body['audioArtifacts'] != null ||
+      (Array.isArray(body['diarization_segments']) && body['diarization_segments'].length > 0);
+    const hasSpeakerInfo =
+      body['speaker_info'] != null &&
+      typeof body['speaker_info'] === 'object' &&
+      Object.keys(body['speaker_info'] as object).length > 0;
+    if (hasArtifacts || hasSpeakerInfo) {
+      return 'partial';
+    }
+    return 'error';
+  }
+
+  applyEmptyIaFieldsOnUpdate(updateData: Record<string, unknown>): void {
+    updateData['transcript'] = null;
+    updateData['diarizedTranscript'] = null;
+    updateData['diarizationSegments'] = null;
+    updateData['summary'] = null;
+    updateData['structured'] = null;
+  }
+
+  async persistIngestResult(params: PersistIngestParams): Promise<string> {
+    const {
+      meetingId,
+      filename,
+      meetingDate,
+      effectiveUserId,
+      categoryId,
+      effectiveSummaryModel,
+      lang,
+      body,
+      timingsMs,
+      stageEvents,
+      requestStartMs,
+      storedAudioArtifacts,
+    } = params;
+    const dbStartMs = Date.now();
+    const persistedLang = resolvePersistedMeetingLang(
+      lang,
+      body.detected_language as string | undefined,
+    );
+    const createData: any = {
+      id: meetingId,
+      title: (body.title as string) ?? '',
+      file: filename,
+      participants: String(body.participants ?? ''),
+      lang: persistedLang,
+      meetingDate,
+      userId: effectiveUserId,
+      categoryId,
+      summaryModel: effectiveSummaryModel,
+      transcript: body.transcript as string | undefined,
+      detectedLanguage: body.detected_language as string | undefined,
+      transcriptProcessingSeconds: body.transcript_processing_seconds as number | undefined,
+      diarizedTranscript: body.diarized_transcript as object | undefined,
+      diarizationSegments: body.diarization_segments as object | undefined,
+      summary: body.summary as object | undefined,
+      structured: body.structured as object | undefined,
+      aiCalled: body.ai_called as boolean | undefined,
+      aiStatus: body.ai_status as string | undefined,
+    };
+    const updateData: any = {
+      title: (body.title as string) ?? undefined,
+      file: filename,
+      participants: String(body.participants ?? ''),
+      lang: persistedLang,
+      meetingDate,
+      userId: effectiveUserId,
+      categoryId,
+      summaryModel: effectiveSummaryModel,
+      transcript: body.transcript as string | undefined,
+      detectedLanguage: body.detected_language as string | undefined,
+      transcriptProcessingSeconds: body.transcript_processing_seconds as number | undefined,
+      diarizedTranscript: body.diarized_transcript as object | undefined,
+      diarizationSegments: body.diarization_segments as object | undefined,
+      summary: body.summary as object | undefined,
+      structured: body.structured as object | undefined,
+      aiCalled: body.ai_called as boolean | undefined,
+      aiStatus: body.ai_status as string | undefined,
+    };
+    if (body.speaker_info !== undefined) {
+      createData.speakerInfo = body.speaker_info as object;
+      updateData.speakerInfo = body.speaker_info as object;
+    }
+    if (storedAudioArtifacts !== undefined) {
+      createData.audioArtifacts = storedAudioArtifacts;
+      updateData.audioArtifacts = storedAudioArtifacts;
+    }
+
+    const finalAiStatus = String(body.ai_status ?? 'error');
+    createData.aiStatus = finalAiStatus;
+    updateData.aiStatus = finalAiStatus;
+    if (finalAiStatus !== 'ok' && !String(body.transcript ?? '').trim()) {
+      this.applyEmptyIaFieldsOnUpdate(updateData);
+    }
+
+    await this.prisma.meeting.upsert({
+      where: { id: meetingId },
+      create: createData,
+      update: updateData,
+    });
+    timingsMs.db = elapsedMs(dbStartMs);
+    timingsMs.total = elapsedMs(requestStartMs);
+    const dbEvent = stageEvents[stageEvents.length - 1];
+    dbEvent.ended_at_ms = Date.now();
+    dbEvent.ok = true;
+    body.processing_metrics = { timings_ms: timingsMs, stages: stageEvents };
+    return finalAiStatus;
+  }
+}
