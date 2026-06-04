@@ -1,58 +1,41 @@
 import { Injectable } from '@nestjs/common';
 import PDFDocument from 'pdfkit';
+import {
+  formatExportTime,
+  normalizeMeetingForExport,
+  type DiarizedTurn,
+  type NormalizedMeetingExport,
+} from '../meeting/shared/utils/meeting-export-data.util';
 
 // ── Palette ───────────────────────────────────────────────────────────────────
 const C = {
-  primary:    '#025C91',
-  primaryDark:'#013d61',
-  accent:     '#2E86C1',
-  speakerA:   '#025C91',
-  speakerB:   '#1E8449',
-  success:    '#1E8449',
-  warn:       '#B7950B',
-  text:       '#1A1A1A',
-  muted:      '#666666',
-  light:      '#F4F6F8',
-  border:     '#D5D8DC',
-  white:      '#FFFFFF',
-  bullet:     '#025C91',
+  primary:     '#025C91',
+  primaryDark: '#013d61',
+  accent:      '#2E86C1',
+  success:     '#1E8449',
+  warn:        '#B7950B',
+  text:        '#1A1A1A',
+  muted:       '#666666',
+  light:       '#F4F6F8',
+  lightAlt:    '#EAF2F8',
+  border:      '#D5D8DC',
+  white:       '#FFFFFF',
 };
 
-// ── Types internes ────────────────────────────────────────────────────────────
-interface DiarizedTurn {
-  start:   number;
-  end:     number;
-  speaker: string;
-  text:    string;
-}
-
-interface MeetingSummary {
-  title:        string;
-  date:         string;
-  participants: string;
-  model:        string;
-  context:      string;
-  key_points:   string[];
-}
-
-interface MeetingStructured {
-  key_points: string[];
-  actions:    string[];
-  decisions:  string[];
-}
+const SPEAKER_COLORS = ['#025C91', '#1E8449', '#7D3C98', '#CA6F1E', '#117A65', '#884EA0'];
 
 @Injectable()
 export class PdfService {
 
-  // ── Entrée publique ─────────────────────────────────────────────────────────
-
   async generateMeetingPdf(meeting: Record<string, unknown>): Promise<Buffer> {
+    const data = normalizeMeetingForExport(meeting);
+
     return new Promise((resolve, reject) => {
       const doc = new PDFDocument({
         size:    'A4',
         margins: { top: 0, bottom: 50, left: 40, right: 40 },
         info: {
-          Title:   (meeting.title as string) || 'Compte Rendu de Réunion',
+          Title:   data.title || 'Compte Rendu de Réunion',
           Author:  'Meeting AI',
           Subject: 'Compte rendu automatique de réunion',
         },
@@ -65,210 +48,209 @@ export class PdfService {
       doc.on('end',   ()     => resolve(Buffer.concat(chunks)));
       doc.on('error', reject);
 
-      this._build(doc, meeting);
+      this._build(doc, data);
 
-      // Dessiner les footers après génération complète (évite les boucles pageAdded)
       const range = doc.bufferedPageRange();
       for (let i = range.start; i < range.start + range.count; i++) {
         doc.switchToPage(i);
-        this._drawFooter(doc, i - range.start + 1);
+        this._drawFooter(doc, i - range.start + 1, data);
       }
 
       doc.end();
     });
   }
 
-  // ── Construction du document ────────────────────────────────────────────────
+  private _build(doc: PDFKit.PDFDocument, data: NormalizedMeetingExport): void {
+    this._drawHeader(doc, data);
+    this._drawMetaBar(doc, data);
+    this._drawToc(doc, data);
 
-  private _build(doc: PDFKit.PDFDocument, meeting: Record<string, unknown>): void {
-    const summary    = this._normalizeSummary(meeting.summary);
-    const structured = this._normalizeStructured(meeting.structured);
-    const transcript = this._parseDiarized(meeting.diarized_transcript) ??
-                       (meeting.transcript ? this._safeText(meeting.transcript, 20000) : null);
+    doc.moveDown(0.4);
 
-    this._drawHeader(doc, meeting, summary);
-    this._drawMetaBar(doc, meeting, summary);
-
-    let y = doc.y + 14;
-    doc.y = y;
-
-    if (transcript) {
-      y = this._drawTranscriptSection(doc, transcript);
-      doc.y = y + 10;
+    if (data.summary?.context || data.summary?.key_points?.length) {
+      this._drawSummarySection(doc, data.summary!);
+      doc.moveDown(0.6);
     }
 
-    if (summary?.context || summary?.key_points?.length) {
-      y = this._drawSummarySection(doc, summary!);
-      doc.y = y + 10;
+    if (data.structured) {
+      this._drawStructuredSection(doc, data.structured);
+      doc.moveDown(0.6);
     }
 
-    if (structured &&
-        (structured.key_points?.length || structured.actions?.length || structured.decisions?.length)) {
-      this._drawStructuredSection(doc, structured);
+    const hasTranscript =
+      data.diarizedTranscript.length > 0 || data.plainTranscript.trim().length > 0;
+    if (hasTranscript) {
+      this._drawTranscriptSection(doc, data);
     }
   }
 
-  // ── En-tête bleu ───────────────────────────────────────────────────────────
-
-  private _drawHeader(
-    doc: PDFKit.PDFDocument,
-    meeting: Record<string, unknown>,
-    summary: MeetingSummary | undefined,
-  ): void {
+  private _drawHeader(doc: PDFKit.PDFDocument, data: NormalizedMeetingExport): void {
     const W = doc.page.width;
 
-    // Bande de fond
-    doc.rect(0, 0, W, 100).fill(C.primary);
+    doc.rect(0, 0, W, 108).fill(C.primary);
+    doc.rect(0, 102, W, 6).fill(C.accent);
 
-    // Bandeau décoratif bas de header
-    doc.rect(0, 95, W, 5).fill(C.accent);
-
-    // Titre du document
     doc.fillColor(C.white)
        .font('Helvetica')
        .fontSize(10)
-       .text('COMPTE RENDU DE RÉUNION', 40, 18, { align: 'center', width: W - 80 });
+       .text('COMPTE RENDU DE RÉUNION', 40, 20, { align: 'center', width: W - 80 });
 
-    const title = (summary?.title ?? meeting.title ?? 'Réunion') as string;
     doc.fillColor(C.white)
        .font('Helvetica-Bold')
-       .fontSize(20)
-       .text(title, 40, 36, { align: 'center', width: W - 80 });
+       .fontSize(22)
+       .text(data.title, 40, 40, { align: 'center', width: W - 80 });
 
-    // Indicateur de langue
-    const lang = (meeting.lang as string ?? 'fr').toUpperCase();
-    doc.fillColor('#FFFFFF')
+    doc.fillColor('#E8F4FC')
        .font('Helvetica')
        .fontSize(9)
-       .text(`Langue : ${lang}`, 40, 78, { align: 'center', width: W - 80 });
+       .text(
+         `Langue : ${data.detectedLanguage} · Durée : ${data.durationLabel}`,
+         40,
+         82,
+         { align: 'center', width: W - 80 },
+       );
 
-    doc.y = 106;
+    doc.y = 118;
   }
 
-  // ── Barre de métadonnées ──────────────────────────────────────────────────
+  private _drawMetaBar(doc: PDFKit.PDFDocument, data: NormalizedMeetingExport): void {
+    const W = doc.page.width;
+    const items = [
+      { label: 'Date',         value: data.dateFormatted },
+      { label: 'Participants', value: data.participants },
+      { label: 'Modèle IA',    value: data.model },
+    ];
+    const colW = (W - 80) / items.length;
+    const barY = doc.y;
 
-  private _drawMetaBar(
-    doc: PDFKit.PDFDocument,
-    meeting: Record<string, unknown>,
-    summary: MeetingSummary | undefined,
-  ): void {
-    const W     = doc.page.width;
-    const items = this._buildMeta(meeting, summary);
-    const colW  = (W - 80) / items.length;
-
-    doc.rect(40, doc.y, W - 80, 44).fill(C.light);
-    doc.rect(40, doc.y, W - 80, 44).stroke(C.border).lineWidth(0.5);
+    doc.rect(40, barY, W - 80, 48).fill(C.light);
+    doc.rect(40, barY, W - 80, 48).stroke(C.border).lineWidth(0.5);
 
     items.forEach((item, i) => {
-      const x = 40 + i * colW + 8;
-      const y = doc.y + 8;
-      doc.fillColor(C.muted).font('Helvetica').fontSize(8).text(item.label, x, y);
-      doc.fillColor(C.text).font('Helvetica-Bold').fontSize(9.5).text(item.value, x, y + 12, { width: colW - 16 });
+      const x = 40 + i * colW + 10;
+      doc.fillColor(C.muted).font('Helvetica').fontSize(8).text(item.label, x, barY + 8);
+      doc.fillColor(C.text).font('Helvetica-Bold').fontSize(9.5)
+         .text(item.value, x, barY + 20, { width: colW - 20 });
     });
 
-    doc.y += 56;
+    doc.y = barY + 58;
   }
 
-  private _buildMeta(
-    meeting: Record<string, unknown>,
-    summary: MeetingSummary | undefined,
-  ): { label: string; value: string }[] {
-    const rawDate = summary?.date ?? meeting.meetingDate ?? meeting.meeting_date ?? '';
-    const participants = summary?.participants ?? (meeting.participants as string) ?? '';
-    const model = summary?.model ?? 'IA';
+  private _drawToc(doc: PDFKit.PDFDocument, data: NormalizedMeetingExport): void {
+    const entries: string[] = [];
+    if (data.summary?.context || data.summary?.key_points?.length) entries.push('Résumé');
+    if (data.structured) entries.push('Synthèse structurée');
+    if (data.diarizedTranscript.length > 0 || data.plainTranscript.trim()) {
+      entries.push('Transcription');
+    }
+    if (entries.length === 0) return;
 
-    return [
-      { label: 'Date',         value: rawDate    ? String(rawDate)    : '—' },
-      { label: 'Participants', value: participants ? String(participants) : '—' },
-      { label: 'Modèle IA',   value: model       ? String(model)      : '—' },
-    ];
+    doc.fillColor(C.muted).font('Helvetica-Bold').fontSize(9).text('Sommaire');
+    doc.moveDown(0.3);
+    entries.forEach((entry, i) => {
+      doc.fillColor(C.primary).font('Helvetica-Bold').fontSize(10).text(`${i + 1}. `, { continued: true });
+      doc.fillColor(C.text).font('Helvetica').fontSize(10).text(entry);
+    });
+    doc.moveDown(0.2);
   }
 
-  // ── Section : Transcription ────────────────────────────────────────────────
-
-  private _drawTranscriptSection(
+  private _drawSummarySection(
     doc: PDFKit.PDFDocument,
-    transcript: DiarizedTurn[] | string,
-  ): number {
-    this._drawSectionHeader(doc, 'TRANSCRIPTION');
-
-    if (typeof transcript === 'string') {
-      doc.fillColor(C.text).font('Helvetica').fontSize(10)
-         .text(this._safeText(transcript, 120000), { align: 'justify', lineGap: 3 });
-      return doc.y;
-    }
-
-    for (const turn of transcript) {
-      const turnText = this._safeText(turn.text, 4000).trim();
-      if (!turnText) continue;
-
-      const timeStr = this._formatTime(turn.start);
-      doc.fillColor(C.muted)
-         .font('Helvetica-Bold')
-         .fontSize(9)
-         .text(`${turn.speaker}  (${timeStr})`);
-      doc.fillColor(C.text)
-         .font('Helvetica')
-         .fontSize(10)
-         .text(turnText, { align: 'left', lineGap: 2 });
-      doc.moveDown(0.4);
-    }
-
-    return doc.y;
-  }
-
-  // ── Section : Résumé ──────────────────────────────────────────────────────
-
-  private _drawSummarySection(doc: PDFKit.PDFDocument, summary: MeetingSummary): number {
+    summary: NonNullable<NormalizedMeetingExport['summary']>,
+  ): void {
     this._drawSectionHeader(doc, 'RÉSUMÉ');
 
     if (summary.context) {
+      this._ensureSpace(doc, 60);
       doc.fillColor(C.muted).font('Helvetica-Bold').fontSize(9).text('Contexte');
-      doc.moveDown(0.3);
-      const contextText = this._safeText(summary.context, 30000);
+      doc.moveDown(0.25);
       doc.fillColor(C.text).font('Helvetica').fontSize(10.5)
-         .text(contextText, { align: 'justify', lineGap: 3 });
-      doc.moveDown(0.6);
+         .text(summary.context, { align: 'justify', lineGap: 3 });
+      doc.moveDown(0.5);
     }
 
     if (summary.key_points?.length) {
       doc.fillColor(C.muted).font('Helvetica-Bold').fontSize(9).text('Points clés');
-      doc.moveDown(0.4);
+      doc.moveDown(0.35);
       this._drawBulletList(doc, summary.key_points, C.primary);
     }
-
-    return doc.y;
   }
 
-  // ── Section : Sortie structurée ────────────────────────────────────────────
+  private _drawStructuredSection(
+    doc: PDFKit.PDFDocument,
+    structured: NonNullable<NormalizedMeetingExport['structured']>,
+  ): void {
+    this._drawSectionHeader(doc, 'SYNTHÈSE STRUCTURÉE');
 
-  private _drawStructuredSection(doc: PDFKit.PDFDocument, structured: MeetingStructured): void {
-    this._drawSectionHeader(doc, 'SORTIE STRUCTURÉE');
-
-    const W = doc.page.width - 80;
     const groups: { label: string; color: string; items: string[] }[] = [
-      { label: 'Points clés', color: C.primary, items: structured.key_points ?? [] },
-      { label: 'Actions',     color: C.success,  items: structured.actions    ?? [] },
-      { label: 'Décisions',   color: C.warn,     items: structured.decisions  ?? [] },
+      { label: 'Actions à mener',        color: C.success, items: structured.actions ?? [] },
+      { label: 'Décisions prises',       color: C.warn,    items: structured.decisions ?? [] },
+      { label: 'Points clés (synthèse)', color: C.primary, items: structured.key_points ?? [] },
     ].filter(g => g.items.length > 0);
 
     for (const group of groups) {
-      // Badge titre de groupe
-      const badgeW  = doc.widthOfString(group.label) + 20;
-      const badgeY  = doc.y;
+      this._ensureSpace(doc, 40);
+      const badgeW = Math.min(doc.widthOfString(group.label) + 24, doc.page.width - 80);
+      const badgeY = doc.y;
       doc.rect(40, badgeY, badgeW, 18).fill(group.color);
       doc.fillColor(C.white).font('Helvetica-Bold').fontSize(9)
          .text(group.label, 50, badgeY + 4, { width: badgeW - 10 });
 
       doc.y = badgeY + 24;
       this._drawBulletList(doc, group.items, group.color);
-      doc.y += 4;
+      doc.y += 6;
     }
   }
 
-  // ── Helpers de dessin ─────────────────────────────────────────────────────
+  private _drawTranscriptSection(doc: PDFKit.PDFDocument, data: NormalizedMeetingExport): void {
+    this._drawSectionHeader(doc, 'TRANSCRIPTION');
+
+    if (data.diarizedTranscript.length > 0) {
+      const speakerColors = new Map<string, string>();
+      let colorIdx = 0;
+      for (const turn of data.diarizedTranscript) {
+        if (!speakerColors.has(turn.speaker)) {
+          speakerColors.set(turn.speaker, SPEAKER_COLORS[colorIdx % SPEAKER_COLORS.length]);
+          colorIdx += 1;
+        }
+        this._drawTranscriptTurn(doc, turn, speakerColors.get(turn.speaker)!);
+      }
+      return;
+    }
+
+    doc.fillColor(C.text).font('Helvetica').fontSize(10)
+       .text(data.plainTranscript.slice(0, 120000), { align: 'justify', lineGap: 3 });
+  }
+
+  private _drawTranscriptTurn(doc: PDFKit.PDFDocument, turn: DiarizedTurn, color: string): void {
+    const x = 40;
+    const contentW = doc.page.width - 80;
+    const innerW = contentW - 16;
+    const text = turn.text.trim();
+    if (!text) return;
+
+    const headerH = 16;
+    const textH = doc.heightOfString(text, { width: innerW, lineGap: 2 });
+    const blockH = headerH + textH + 14;
+
+    this._ensureSpace(doc, blockH + 8);
+
+    const y = doc.y;
+    doc.rect(x, y, contentW, blockH).fill(C.lightAlt);
+    doc.rect(x, y, 4, blockH).fill(color);
+
+    const timeStr = formatExportTime(turn.start);
+    doc.fillColor(color).font('Helvetica-Bold').fontSize(9)
+       .text(`${turn.speaker}  ·  ${timeStr}`, x + 12, y + 6, { width: innerW });
+
+    doc.fillColor(C.text).font('Helvetica').fontSize(10)
+       .text(text, x + 12, y + headerH + 2, { width: innerW, lineGap: 2 });
+
+    doc.y = y + blockH + 8;
+  }
 
   private _drawSectionHeader(doc: PDFKit.PDFDocument, title: string): void {
+    this._ensureSpace(doc, 40);
     const W = doc.page.width - 80;
     const y = doc.y;
 
@@ -283,17 +265,23 @@ export class PdfService {
 
   private _drawBulletList(doc: PDFKit.PDFDocument, items: string[], color: string): void {
     for (const rawItem of items.slice(0, 300)) {
-      const item = this._safeText(rawItem, 3000).trim();
+      const item = rawItem.trim();
       if (!item) continue;
+      this._ensureSpace(doc, 18);
       doc.fillColor(color).font('Helvetica-Bold').fontSize(10).text('• ', { continued: true });
       doc.fillColor(C.text).font('Helvetica').fontSize(10).text(item, { align: 'left', lineGap: 2 });
-      doc.moveDown(0.2);
+      doc.moveDown(0.15);
     }
   }
 
-  private _drawFooter(doc: PDFKit.PDFDocument, pageNum: number): void {
-    // Important: préserver la position du curseur pour éviter
-    // d'impacter le flux de texte principal (sinon boucles de pages).
+  private _ensureSpace(doc: PDFKit.PDFDocument, needed: number): void {
+    const bottom = doc.page.height - doc.page.margins.bottom - 10;
+    if (doc.y + needed <= bottom) return;
+    doc.addPage();
+    doc.y = doc.page.margins.top;
+  }
+
+  private _drawFooter(doc: PDFKit.PDFDocument, pageNum: number, data: NormalizedMeetingExport): void {
     const prevX = doc.x;
     const prevY = doc.y;
 
@@ -304,12 +292,13 @@ export class PdfService {
     doc.rect(0, y - 2, W, 42).fill(C.light);
     doc.moveTo(40, y - 2).lineTo(W - 40, y - 2).stroke(C.border).lineWidth(0.5);
 
-    const generated = new Date().toLocaleDateString('fr-FR', {
-      day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit',
-    });
-
     doc.fillColor(C.muted).font('Helvetica').fontSize(8)
-       .text(`Généré le ${generated} · Meeting AI`, 40, y + 8, { width: W - 120, lineBreak: false });
+       .text(
+         `${data.title} · Généré le ${data.generatedAt} · Meeting AI`,
+         40,
+         y + 8,
+         { width: W - 120, lineBreak: false },
+       );
 
     doc.fillColor(C.muted).font('Helvetica').fontSize(8)
        .text(`Page ${pageNum}`, 0, y + 8, { width: W - 40, align: 'right', lineBreak: false });
@@ -317,72 +306,5 @@ export class PdfService {
     doc.restore();
     doc.x = prevX;
     doc.y = prevY;
-  }
-
-  // ── Utilitaires ────────────────────────────────────────────────────────────
-
-  private _parseDiarized(raw: unknown): DiarizedTurn[] | null {
-    if (!raw) return null;
-    try {
-      const arr = typeof raw === 'string' ? JSON.parse(raw) : raw;
-      if (!Array.isArray(arr) || arr.length === 0) return null;
-      const turns = arr
-        .map((t: any) => ({
-          start: typeof t?.start === 'number' ? t.start : 0,
-          end: typeof t?.end === 'number' ? t.end : 0,
-          speaker: this._safeText(t?.speaker, 60),
-          text: this._safeText(t?.text, 1500),
-        }))
-        .filter((t: DiarizedTurn) => t.text.trim().length > 0);
-      return turns.slice(0, 2000);
-    } catch {
-      return null;
-    }
-  }
-
-  private _formatTime(seconds: number): string {
-    if (!seconds && seconds !== 0) return '';
-    const m = Math.floor(seconds / 60);
-    const s = Math.floor(seconds % 60);
-    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-  }
-
-  private _safeText(value: unknown, maxLen: number): string {
-    const str = typeof value === 'string' ? value : String(value ?? '');
-    if (str.length <= maxLen) return str;
-    return `${str.slice(0, maxLen)}...`;
-  }
-
-  private _normalizeSummary(raw: unknown): MeetingSummary | undefined {
-    if (!raw) return undefined;
-    const s = (typeof raw === 'string' ? this._tryParseJson(raw) : raw) as any;
-    if (!s || typeof s !== 'object') return undefined;
-    return {
-      title: this._safeText(s.title, 300),
-      date: this._safeText(s.date, 120),
-      participants: this._safeText(s.participants, 400),
-      model: this._safeText(s.model, 120),
-      context: this._safeText(s.context, 8000),
-      key_points: Array.isArray(s.key_points) ? s.key_points.map((x: unknown) => this._safeText(x, 800)).slice(0, 120) : [],
-    };
-  }
-
-  private _normalizeStructured(raw: unknown): MeetingStructured | undefined {
-    if (!raw) return undefined;
-    const s = (typeof raw === 'string' ? this._tryParseJson(raw) : raw) as any;
-    if (!s || typeof s !== 'object') return undefined;
-    return {
-      key_points: Array.isArray(s.key_points) ? s.key_points.map((x: unknown) => this._safeText(x, 800)).slice(0, 120) : [],
-      actions: Array.isArray(s.actions) ? s.actions.map((x: unknown) => this._safeText(x, 800)).slice(0, 120) : [],
-      decisions: Array.isArray(s.decisions) ? s.decisions.map((x: unknown) => this._safeText(x, 800)).slice(0, 120) : [],
-    };
-  }
-
-  private _tryParseJson(raw: string): unknown {
-    try {
-      return JSON.parse(raw);
-    } catch {
-      return raw;
-    }
   }
 }

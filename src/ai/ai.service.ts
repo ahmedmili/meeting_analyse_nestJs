@@ -71,6 +71,7 @@ export interface WhisperxPipelineResponse {
     num_segments_raw?: number;
     num_segments_merged?: number;
   };
+  preprocess_meta?: Record<string, unknown>;
 }
 
 export interface AudioArtifactsExportResponse {
@@ -310,6 +311,7 @@ export class AiService {
       const form = new FormData();
       const mime = this._mimeFromExt(path.extname(filename));
       form.append('audio', new Blob([new Uint8Array(buffer)], { type: mime }), filename);
+      form.append('already_preprocessed', 'false');
       if (lang && ['fr', 'en', 'ar'].includes(lang)) form.append('language', lang);
       if (Number.isFinite(opts?.minSpeakers) && (opts!.minSpeakers as number) >= 1) {
         form.append('min_speakers', String(opts!.minSpeakers));
@@ -347,6 +349,7 @@ export class AiService {
     buffer: Buffer,
     filename: string,
     expectedSpeakers?: number,
+    alreadyPreprocessed = false,
   ): Promise<DiarizeResponse | null> {
     if (!this.baseUrl) return null;
     if (!AiService.isAudioSupportedForAi(filename)) return null;
@@ -356,6 +359,10 @@ export class AiService {
       const form = new FormData();
       const mime = this._mimeFromExt(path.extname(filename));
       form.append('audio', new Blob([new Uint8Array(buffer)], { type: mime }), filename);
+      form.append(
+        'already_preprocessed',
+        alreadyPreprocessed ? 'true' : 'false',
+      );
       if (Number.isFinite(expectedSpeakers) && (expectedSpeakers as number) >= 2) {
         form.append('expected_speakers', String(Math.min(8, Number(expectedSpeakers))));
       }

@@ -47,9 +47,16 @@ export class MeetingAiPipelineService {
     wavBuffer: Buffer,
     filename: string,
     expectedSpeakers: number | undefined,
+    alreadyPreprocessed = false,
   ) {
     return retryAsync(
-      () => this.aiService.runDiarize(wavBuffer, filename, expectedSpeakers),
+      () =>
+        this.aiService.runDiarize(
+          wavBuffer,
+          filename,
+          expectedSpeakers,
+          alreadyPreprocessed,
+        ),
       MeetingAiPipelineService.AI_RETRIES,
       (attempt, error) => {
         this.pipelineLogger.structured('warn', 'ai_retry', meetingId, {

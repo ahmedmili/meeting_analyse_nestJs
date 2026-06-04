@@ -443,6 +443,11 @@ export class MeetingController {
       format: body?.format ?? '',
       clientMeetingId: meetingId,
       expectedSpeakers,
+      captureMetadata: {
+        capture_preset: body?.capture_preset,
+        capture_engine: body?.capture_engine,
+        capture_sample_rate: body?.capture_sample_rate,
+      },
     }).catch(async (error: unknown) => {
       const msg = error instanceof Error ? error.message : String(error);
       await this.prisma.meeting

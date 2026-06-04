@@ -47,6 +47,11 @@ export type MeetingIngestUploadParams = {
   format: string;
   clientMeetingId: string;
   expectedSpeakers?: number;
+  captureMetadata?: {
+    capture_preset?: string;
+    capture_engine?: string;
+    capture_sample_rate?: string;
+  };
 };
 
 @Injectable()
@@ -169,6 +174,8 @@ export class MeetingIngestService {
         'Nous analysons les locuteurs et transcrivons chaque intervention (pipeline WhisperX)…',
     });
     // Sequential by default: parallel WhisperX + /diarize races on torch/torchvision (Windows).
+    const parallelWxDiarize =
+      (process.env.PARALLEL_WHISPERX_DIARIZE ?? '').trim().toLowerCase() === 'true';
     const runWhisperx = () =>
       this.aiPipeline.runWhisperx(
         meetingId,
@@ -178,10 +185,14 @@ export class MeetingIngestService {
         expectedSpeakers,
       );
     const runDiarize = () =>
-      this.aiPipeline.runDiarize(meetingId, wavBuffer, filename, expectedSpeakers);
+      this.aiPipeline.runDiarize(
+        meetingId,
+        wavBuffer,
+        filename,
+        expectedSpeakers,
+        !parallelWxDiarize,
+      );
 
-    const parallelWxDiarize =
-      (process.env.PARALLEL_WHISPERX_DIARIZE ?? '').trim().toLowerCase() === 'true';
     let whisperx: Awaited<ReturnType<typeof runWhisperx>>;
     let diarize: Awaited<ReturnType<typeof runDiarize>>;
     if (parallelWxDiarize) {
@@ -205,6 +216,9 @@ export class MeetingIngestService {
         });
       }
       diarize = await runDiarize();
+    }
+    if (whisperx && (whisperx as { preprocess_meta?: unknown }).preprocess_meta) {
+      body.preprocess_meta = (whisperx as { preprocess_meta?: unknown }).preprocess_meta;
     }
     const parallelElapsed = elapsedMs(parallelStart);
     timingsMs.whisperx_pipeline = parallelElapsed;
@@ -361,6 +375,12 @@ export class MeetingIngestService {
             key_points: structured.key_points ?? [],
             actions: structured.actions ?? [],
             decisions: structured.decisions ?? [],
+            ...(body.capture_metadata
+              ? { capture_metadata: body.capture_metadata as object }
+              : {}),
+            ...(body.preprocess_meta
+              ? { preprocess_meta: body.preprocess_meta as object }
+              : {}),
           };
         }
 
@@ -398,6 +418,7 @@ export class MeetingIngestService {
       format,
       clientMeetingId,
       expectedSpeakers,
+      captureMetadata,
     } = p;
     const requestStartMs = Date.now();
     const timingsMs: Record<string, number> = {};
@@ -419,6 +440,7 @@ export class MeetingIngestService {
         received_format: (actualFormat || format || file.mimetype || '').toLowerCase(),
         audio_bytes: file.buffer.length,
         stored_audio_bytes: wavBuffer.length,
+        capture_metadata: captureMetadata ?? null,
       });
       this.meetingProgress.emit(meetingId, {
         step: 'received',
@@ -443,6 +465,9 @@ export class MeetingIngestService {
         summary_model: effectiveSummaryModel,
         lang: lang ?? 'auto',
       };
+      if (captureMetadata) {
+        body.capture_metadata = captureMetadata;
+      }
 
       const extLower = ext.toLowerCase();
       const aiSupportedExt = ['.wav', '.webm', '.mp3', '.ogg', '.m4a', '.flac', '.mp4'];

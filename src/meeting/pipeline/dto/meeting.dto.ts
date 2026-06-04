@@ -74,6 +74,21 @@ export class CreateMeetingDto {
   @Min(2)
   @Max(8)
   expected_speakers?: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(50)
+  capture_preset?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(50)
+  capture_engine?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(20)
+  capture_sample_rate?: string;
 }
 
 export class MeetingChatDto {

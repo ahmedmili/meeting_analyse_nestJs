@@ -135,6 +135,21 @@ export class MeetingPersistenceService {
       createData.audioArtifacts = storedAudioArtifacts;
       updateData.audioArtifacts = storedAudioArtifacts;
     }
+    const captureMeta = body.capture_metadata as object | undefined;
+    const preprocessMeta = body.preprocess_meta as object | undefined;
+    if (captureMeta || preprocessMeta) {
+      const existingStructured =
+        body.structured && typeof body.structured === 'object'
+          ? (body.structured as Record<string, unknown>)
+          : {};
+      const mergedStructured = {
+        ...existingStructured,
+        ...(captureMeta ? { capture_metadata: captureMeta } : {}),
+        ...(preprocessMeta ? { preprocess_meta: preprocessMeta } : {}),
+      };
+      createData.structured = mergedStructured;
+      updateData.structured = mergedStructured;
+    }
 
     const finalAiStatus = String(body.ai_status ?? 'error');
     createData.aiStatus = finalAiStatus;

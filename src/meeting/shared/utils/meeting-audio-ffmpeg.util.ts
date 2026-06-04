@@ -39,9 +39,11 @@ export async function convertAnyAudioToWav(inputBuffer: Buffer): Promise<Buffer>
         '-acodec',
         'pcm_s16le',
         '-ar',
-        '16000',
+        '48000',
         '-ac',
         '1',
+        '-af',
+        'highpass=f=80',
         outputPath,
       ];
       const proc = spawn('ffmpeg', args, { windowsHide: true });
