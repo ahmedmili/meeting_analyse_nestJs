@@ -45,7 +45,7 @@ export type EnrichedSpeakersForPipeline = {
 
 function toIdentityMode(confidence: number | null | undefined): 'auto_assign' | 'suggest' | 'needs_review' {
   if (typeof confidence !== 'number' || Number.isNaN(confidence)) return 'needs_review';
-  if (confidence >= 0.9) return 'auto_assign';
+  if (confidence >= 0.93) return 'auto_assign';
   if (confidence >= 0.75) return 'suggest';
   return 'needs_review';
 }
@@ -81,8 +81,17 @@ export async function enrichSpeakersAfterDiarization(
   for (const [spkId, info] of Object.entries(speakerInfo)) {
     const vPipe = info.voice_embedding_pipeline ?? null;
     const vTier = voiceTierFromPipeline(vPipe);
+    const identityMode =
+      info.identity_mode === 'auto_assign' ||
+      info.identity_mode === 'suggest' ||
+      info.identity_mode === 'needs_review'
+        ? info.identity_mode
+        : toIdentityMode(info.confidence);
     if (info.name) {
-      nameMap[spkId] = info.name;
+      // Only high-confidence matches rename speakers in the transcript; suggestions stay as SPEAKER_xx.
+      if (identityMode === 'auto_assign') {
+        nameMap[spkId] = info.name;
+      }
       pendingSpeakerMatches.push({
         speaker_id: spkId,
         suggested_name: info.name,
@@ -92,7 +101,7 @@ export async function enrichSpeakersAfterDiarization(
         profile_match_source: namedProfileMatchLayer(info),
         voice_embedding_pipeline: vPipe,
         voice_tier: vTier,
-        identity_mode: toIdentityMode(info.confidence),
+        identity_mode: identityMode,
       });
     } else {
       unknownSpeakers.push({

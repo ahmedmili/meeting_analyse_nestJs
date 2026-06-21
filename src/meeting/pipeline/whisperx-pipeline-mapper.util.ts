@@ -50,6 +50,49 @@ function overlapDuration(a: { start: number; end: number }, b: { start: number; 
  * Si aucun overlap, l'entrée garde `embedding: []` et la pipeline source vaut
  * `ai_whisperx_pipeline` (pas de matching possible côté Prisma).
  */
+function emptyWhisperxSpeakerInfo(): SpeakerInfo {
+  return {
+    name: null,
+    profile_id: null,
+    confidence: null,
+    embedding: [],
+    identity_mode: 'needs_review',
+    profile_match_source: null,
+    voice_embedding_pipeline: 'ai_whisperx_pipeline',
+  };
+}
+
+function mfccOverlapByWhisperxSpeaker(
+  wxSpk: string,
+  segs: WhisperxPipelineSegment[],
+  mfccSegments: { start_s?: number; end_s?: number; speaker?: string }[],
+): Record<string, number> {
+  const wxIntervals = segs
+    .filter((s) => String(s.speaker ?? '').trim() === wxSpk)
+    .map((s) => ({ start: Number(s.start ?? 0), end: Number(s.end ?? 0) }))
+    .filter((iv) => Number.isFinite(iv.start) && Number.isFinite(iv.end) && iv.end > iv.start);
+
+  const overlapByMfcc: Record<string, number> = {};
+  for (const wxIv of wxIntervals) {
+    for (const mfcc of mfccSegments) {
+      const mfccSpk = String(mfcc.speaker ?? '').trim();
+      if (!mfccSpk) continue;
+      const mfccIv = { start: Number(mfcc.start_s ?? 0), end: Number(mfcc.end_s ?? 0) };
+      if (!Number.isFinite(mfccIv.start) || !Number.isFinite(mfccIv.end) || mfccIv.end <= mfccIv.start) continue;
+      const o = overlapDuration(wxIv, mfccIv);
+      if (o > 0) {
+        overlapByMfcc[mfccSpk] = (overlapByMfcc[mfccSpk] ?? 0) + o;
+      }
+    }
+  }
+  return overlapByMfcc;
+}
+
+/**
+ * Assign each MFCC cluster and stored profile at most once. When WhisperX finds more
+ * speakers than MFCC clusters, extra speakers stay unknown instead of inheriting
+ * the same profile as the best-overlap match.
+ */
 export function mergeMfccEmbeddingsIntoWhisperxSpeakers(
   whisperxSegments: WhisperxPipelineSegment[] | null | undefined,
   diarize: DiarizeResponse | null | undefined,
@@ -64,27 +107,9 @@ export function mergeMfccEmbeddingsIntoWhisperxSpeakers(
   const mfccSpeakerInfo: Record<string, SpeakerInfo> =
     (diarize?.speaker_info as Record<string, SpeakerInfo> | undefined) ?? {};
 
-  const out: Record<string, SpeakerInfo> = {};
-  for (const wxSpk of whisperxSpeakers) {
-    const wxIntervals = segs
-      .filter((s) => String(s.speaker ?? '').trim() === wxSpk)
-      .map((s) => ({ start: Number(s.start ?? 0), end: Number(s.end ?? 0) }))
-      .filter((iv) => Number.isFinite(iv.start) && Number.isFinite(iv.end) && iv.end > iv.start);
-
-    const overlapByMfcc: Record<string, number> = {};
-    for (const wxIv of wxIntervals) {
-      for (const mfcc of mfccSegments) {
-        const mfccSpk = String(mfcc.speaker ?? '').trim();
-        if (!mfccSpk) continue;
-        const mfccIv = { start: Number(mfcc.start_s ?? 0), end: Number(mfcc.end_s ?? 0) };
-        if (!Number.isFinite(mfccIv.start) || !Number.isFinite(mfccIv.end) || mfccIv.end <= mfccIv.start) continue;
-        const o = overlapDuration(wxIv, mfccIv);
-        if (o > 0) {
-          overlapByMfcc[mfccSpk] = (overlapByMfcc[mfccSpk] ?? 0) + o;
-        }
-      }
-    }
-
+  type WxCandidate = { wxSpk: string; bestMfcc: string | null; bestOverlap: number };
+  const candidates: WxCandidate[] = whisperxSpeakers.map((wxSpk) => {
+    const overlapByMfcc = mfccOverlapByWhisperxSpeaker(wxSpk, segs, mfccSegments);
     let bestMfcc: string | null = null;
     let bestOverlap = 0;
     for (const [k, v] of Object.entries(overlapByMfcc)) {
@@ -93,29 +118,48 @@ export function mergeMfccEmbeddingsIntoWhisperxSpeakers(
         bestMfcc = k;
       }
     }
+    return { wxSpk, bestMfcc, bestOverlap };
+  });
+  candidates.sort((a, b) => b.bestOverlap - a.bestOverlap);
 
-    if (bestMfcc && mfccSpeakerInfo[bestMfcc]) {
-      const mfccInfo = mfccSpeakerInfo[bestMfcc];
+  const usedMfccClusters = new Set<string>();
+  const usedProfileIds = new Set<string>();
+  const out: Record<string, SpeakerInfo> = {};
+
+  for (const { wxSpk, bestMfcc, bestOverlap } of candidates) {
+    if (!bestMfcc || bestOverlap <= 0 || !mfccSpeakerInfo[bestMfcc]) {
+      out[wxSpk] = emptyWhisperxSpeakerInfo();
+      continue;
+    }
+    if (usedMfccClusters.has(bestMfcc)) {
+      out[wxSpk] = emptyWhisperxSpeakerInfo();
+      continue;
+    }
+    usedMfccClusters.add(bestMfcc);
+
+    const mfccInfo = mfccSpeakerInfo[bestMfcc];
+    const profileId = mfccInfo.profile_id ?? null;
+    if (profileId && usedProfileIds.has(profileId)) {
       out[wxSpk] = {
-        name: mfccInfo.name ?? null,
-        profile_id: mfccInfo.profile_id ?? null,
-        confidence: mfccInfo.confidence ?? null,
+        ...emptyWhisperxSpeakerInfo(),
         embedding: Array.isArray(mfccInfo.embedding) ? mfccInfo.embedding : [],
-        identity_mode: mfccInfo.identity_mode ?? null,
-        profile_match_source: mfccInfo.profile_match_source ?? null,
         voice_embedding_pipeline: mfccInfo.voice_embedding_pipeline ?? 'python_mfcc',
       };
-    } else {
-      out[wxSpk] = {
-        name: null,
-        profile_id: null,
-        confidence: null,
-        embedding: [],
-        identity_mode: 'needs_review',
-        profile_match_source: null,
-        voice_embedding_pipeline: 'ai_whisperx_pipeline',
-      };
+      continue;
     }
+    if (profileId) {
+      usedProfileIds.add(profileId);
+    }
+
+    out[wxSpk] = {
+      name: mfccInfo.name ?? null,
+      profile_id: profileId,
+      confidence: mfccInfo.confidence ?? null,
+      embedding: Array.isArray(mfccInfo.embedding) ? mfccInfo.embedding : [],
+      identity_mode: mfccInfo.identity_mode ?? null,
+      profile_match_source: mfccInfo.profile_match_source ?? null,
+      voice_embedding_pipeline: mfccInfo.voice_embedding_pipeline ?? 'python_mfcc',
+    };
   }
   return out;
 }
