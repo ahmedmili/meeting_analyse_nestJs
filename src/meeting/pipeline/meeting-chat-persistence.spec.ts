@@ -2,6 +2,7 @@ import { BadGatewayException } from '@nestjs/common';
 import { MeetingController } from './meeting.controller';
 
 describe('MeetingController persistent chat', () => {
+  const originalClerkSecret = process.env.CLERK_SECRET_KEY;
   const meeting = {
     id: 'meeting-1',
     title: 'Planning',
@@ -18,6 +19,18 @@ describe('MeetingController persistent chat', () => {
   };
 
   const req = { headers: {} } as any;
+
+  beforeEach(() => {
+    delete process.env.CLERK_SECRET_KEY;
+  });
+
+  afterEach(() => {
+    if (originalClerkSecret === undefined) {
+      delete process.env.CLERK_SECRET_KEY;
+    } else {
+      process.env.CLERK_SECRET_KEY = originalClerkSecret;
+    }
+  });
 
   function makeController(overrides?: {
     ai?: Record<string, jest.Mock>;

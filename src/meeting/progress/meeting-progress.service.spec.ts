@@ -26,12 +26,32 @@ describe('MeetingProgressService', () => {
     expect(b).toEqual(['waiting', 'y']);
   });
 
-  it('rejoue le dernier événement aux nouveaux abonnés SSE', () => {
+  it('rejoue le dernier événement en cours aux nouveaux abonnés SSE', () => {
     const svc = new MeetingProgressService();
     svc.emit('m-replay', { step: 'whisperx', message: 'en cours…' });
     const steps: string[] = [];
     svc.stream('m-replay').subscribe((e) => steps.push(e.step));
     expect(steps).toEqual(['whisperx']);
     expect(svc.getLastEvent('m-replay')?.message).toBe('en cours…');
+  });
+
+  it('ne rejoue pas un événement terminal (done) aux nouveaux abonnés SSE', () => {
+    const svc = new MeetingProgressService();
+    svc.emit('m-replay-done', { step: 'error', message: 'échec', done: true });
+    const steps: string[] = [];
+    svc.stream('m-replay-done').subscribe((e) => steps.push(e.step));
+    expect(steps).toEqual(['waiting']);
+  });
+
+  it('reset supprime le dernier événement terminal avant un nouveau run', () => {
+    const svc = new MeetingProgressService();
+    svc.emit('m-reset', { step: 'saved', message: 'ancien run', done: true });
+    svc.reset('m-reset');
+
+    const steps: string[] = [];
+    svc.stream('m-reset').subscribe((e) => steps.push(e.step));
+
+    expect(svc.getLastEvent('m-reset')).toBeNull();
+    expect(steps).toEqual(['waiting']);
   });
 });

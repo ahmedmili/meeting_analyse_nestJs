@@ -29,13 +29,36 @@ export type PersistIngestParams = {
 export class MeetingPersistenceService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async markMeetingStatus(meetingId: string, aiStatus: string): Promise<void> {
+  async markMeetingStatus(meetingId: string, aiStatus: string, aiError?: string | null): Promise<void> {
+    const data: Record<string, unknown> = { aiCalled: true, aiStatus };
+    if (aiError !== undefined) {
+      data.aiError = aiError;
+    } else if (aiStatus === 'processing' || aiStatus === 'queued') {
+      data.aiError = null;
+    }
     await this.prisma.meeting
       .update({
         where: { id: meetingId },
-        data: { aiCalled: true, aiStatus },
+        data: data as any,
       })
       .catch(() => undefined);
+  }
+
+  deriveFailureReason(body: Record<string, unknown>): string | null {
+    const candidates = [
+      body['ai_error'],
+      body['transcript_error'],
+      body['vad_error'],
+      body['db_error'],
+      body['ai_skip_reason'],
+    ];
+    for (const value of candidates) {
+      const text = String(value ?? '').trim();
+      if (text) return text.slice(0, 4000);
+    }
+    const status = String(body['ai_status'] ?? '').trim();
+    if (status === 'error') return 'Le pipeline IA a échoué sans raison détaillée.';
+    return null;
   }
 
   deriveIngestAiStatus(body: Record<string, unknown>): string {
@@ -154,6 +177,9 @@ export class MeetingPersistenceService {
     const finalAiStatus = String(body.ai_status ?? 'error');
     createData.aiStatus = finalAiStatus;
     updateData.aiStatus = finalAiStatus;
+    const failureReason = finalAiStatus === 'ok' ? null : this.deriveFailureReason(body);
+    createData.aiError = failureReason;
+    updateData.aiError = failureReason;
     if (finalAiStatus !== 'ok' && !String(body.transcript ?? '').trim()) {
       this.applyEmptyIaFieldsOnUpdate(updateData);
     }

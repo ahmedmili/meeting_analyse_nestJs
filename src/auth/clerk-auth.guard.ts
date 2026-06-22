@@ -61,11 +61,17 @@ export class ClerkAuthGuard implements CanActivate {
   private allowMissingSecret(): boolean {
     const explicit = (process.env.CLERK_AUTH_ALLOW_MISSING_SECRET ?? '').trim().toLowerCase();
     if (explicit === 'true') {
+      const env = (process.env.NODE_ENV ?? '').trim().toLowerCase();
+      if (env === 'production') {
+        console.warn(
+          '[ClerkAuthGuard] CLERK_AUTH_ALLOW_MISSING_SECRET=true is set in production — ' +
+            'authentication is DISABLED. Set CLERK_SECRET_KEY to enforce auth.',
+        );
+      }
       return true;
     }
-    if (explicit === 'false') {
-      return false;
-    }
-    return (process.env.NODE_ENV ?? '').trim().toLowerCase() !== 'production';
+    // Deny by default when the secret is absent — require an explicit opt-in.
+    // NODE_ENV alone is not a reliable signal (staging, CI, misconfigured prod).
+    return false;
   }
 }

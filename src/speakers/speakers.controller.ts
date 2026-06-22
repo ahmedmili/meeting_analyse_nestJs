@@ -71,7 +71,7 @@ export class SpeakersController {
     }
     // Backward compatibility for legacy rows without userId:
     // allow access only if requester is authenticated and row is unowned.
-    if (profile.userId && ownerId && profile.userId !== ownerId) {
+    if (profile.userId && profile.userId !== ownerId) {
       throw new NotFoundException('Profil introuvable');
     }
   }
@@ -106,7 +106,7 @@ export class SpeakersController {
         where: { id: body.profile_id },
       });
       if (existing) {
-        if (existing.userId && ownerId && existing.userId !== ownerId) {
+        if (existing.userId && existing.userId !== ownerId) {
           throw new NotFoundException('Profil introuvable');
         }
         const currentEmbeddings = (existing.embeddings as number[][]) ?? [];
@@ -260,6 +260,14 @@ export class SpeakersController {
     if (!out.ok) {
       throw new BadGatewayException(out.error || "Échec de l'enrollment");
     }
+    if (out.profile_id) {
+      await this.prisma.speakerProfile
+        .update({
+          where: { id: out.profile_id },
+          data: { name: out.name ?? n, userId: this.resolveSpeakerOwnerId(req) },
+        })
+        .catch(() => undefined);
+    }
     return out;
   }
 
@@ -299,19 +307,46 @@ export class SpeakersController {
       );
     }
 
-    const out = await this.aiService.registerSpeaker(name, embedding, profileId);
-    if (!out) {
-      throw new ServiceUnavailableException(
-        "Enrollment indisponible (AI_SERVICE_URL non défini, ou service Python indisponible)",
-      );
-    }
-    if (!out.ok) {
-      throw new BadGatewayException(out.error || "Échec de l'enrollment depuis la réunion");
+    const ownerId = this.resolveSpeakerOwnerId(req);
+    let persisted: { id: string; name: string };
+    if (profileId) {
+      const existing = await this.prisma.speakerProfile.findUnique({ where: { id: profileId } });
+      if (existing) {
+        if (existing.userId && existing.userId !== ownerId) {
+          throw new NotFoundException('Profil introuvable');
+        }
+        const currentEmbeddings = (existing.embeddings as number[][]) ?? [];
+        persisted = await this.prisma.speakerProfile.update({
+          where: { id: profileId },
+          data: {
+            name,
+            embeddings: [...currentEmbeddings, embedding],
+            userId: existing.userId ?? ownerId,
+          },
+        });
+      } else {
+        persisted = await this.prisma.speakerProfile.create({
+          data: {
+            id: profileId,
+            name,
+            userId: ownerId,
+            embeddings: [embedding],
+          },
+        });
+      }
+    } else {
+      persisted = await this.prisma.speakerProfile.create({
+        data: {
+          name,
+          userId: ownerId,
+          embeddings: [embedding],
+        },
+      });
     }
     return {
       ok: true,
-      profile_id: out.profile_id,
-      name: out.name ?? name,
+      profile_id: persisted.id,
+      name: persisted.name,
       source: 'meeting_speaker_info',
       meeting_id: meetingId,
       speaker_id: speakerId,

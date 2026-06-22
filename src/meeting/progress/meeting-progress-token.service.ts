@@ -43,10 +43,11 @@ export class MeetingProgressTokenService {
       return;
     }
     const value = (token ?? '').trim();
-    if (!value.includes('.')) {
+    const parts = value.split('.');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) {
       throw new UnauthorizedException('Jeton de progression invalide');
     }
-    const [payload, sig] = value.split('.', 2);
+    const [payload, sig] = parts;
     const expected = createHmac('sha256', secret).update(payload).digest('base64url');
     if (
       sig.length !== expected.length ||

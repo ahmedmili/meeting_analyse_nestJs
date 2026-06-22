@@ -33,6 +33,7 @@ model Meeting {
   audioArtifacts              Json?    @map("audio_artifacts")
   aiCalled                    Boolean? @default(false) @map("ai_called")
   aiStatus                    String?  @map("ai_status")
+  aiError                     String?  @map("ai_error")
 
   createdAt                   DateTime @default(now()) @map("created_at")
 

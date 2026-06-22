@@ -62,6 +62,24 @@ function emptyWhisperxSpeakerInfo(): SpeakerInfo {
   };
 }
 
+function speakerInfoFromMfcc(
+  mfccSpeaker: string,
+  mfccInfo: SpeakerInfo,
+  overlapS: number | null,
+): SpeakerInfo {
+  return {
+    name: mfccInfo.name ?? null,
+    profile_id: mfccInfo.profile_id ?? null,
+    confidence: mfccInfo.confidence ?? null,
+    embedding: Array.isArray(mfccInfo.embedding) ? mfccInfo.embedding : [],
+    identity_mode: mfccInfo.identity_mode ?? null,
+    profile_match_source: mfccInfo.profile_match_source ?? null,
+    voice_embedding_pipeline: mfccInfo.voice_embedding_pipeline ?? 'python_mfcc',
+    mapped_mfcc_speaker: mfccSpeaker,
+    mapping_overlap_s: overlapS,
+  };
+}
+
 function mfccOverlapByWhisperxSpeaker(
   wxSpk: string,
   segs: WhisperxPipelineSegment[],
@@ -151,14 +169,24 @@ export function mergeMfccEmbeddingsIntoWhisperxSpeakers(
       usedProfileIds.add(profileId);
     }
 
-    out[wxSpk] = {
-      name: mfccInfo.name ?? null,
-      profile_id: profileId,
-      confidence: mfccInfo.confidence ?? null,
-      embedding: Array.isArray(mfccInfo.embedding) ? mfccInfo.embedding : [],
-      identity_mode: mfccInfo.identity_mode ?? null,
-      profile_match_source: mfccInfo.profile_match_source ?? null,
-      voice_embedding_pipeline: mfccInfo.voice_embedding_pipeline ?? 'python_mfcc',
+    out[wxSpk] = speakerInfoFromMfcc(
+      bestMfcc,
+      { ...mfccInfo, profile_id: profileId },
+      Number(bestOverlap.toFixed(2)),
+    );
+  }
+
+  for (const [mfccSpk, mfccInfo] of Object.entries(mfccSpeakerInfo)) {
+    if (usedMfccClusters.has(mfccSpk)) continue;
+    if (!Array.isArray(mfccInfo.embedding) || mfccInfo.embedding.length === 0) continue;
+    if (out[mfccSpk]) continue;
+    out[mfccSpk] = {
+      ...speakerInfoFromMfcc(mfccSpk, mfccInfo, null),
+      name: null,
+      profile_id: null,
+      confidence: null,
+      identity_mode: 'needs_review',
+      profile_match_source: null,
     };
   }
   return out;

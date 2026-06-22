@@ -96,6 +96,8 @@ export class MeetingProgressController {
             step: last.step,
             message: last.message,
             heartbeat: true,
+            progress_pct: last.progress_pct,
+            speaker_count: last.speaker_count,
           }),
         } as MessageEvent;
       }),

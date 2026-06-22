@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { existsSync } from 'fs';
 import { readFile, writeFile } from 'fs/promises';
-import { basename, join } from 'path';
+import { basename, join, resolve } from 'path';
 import { AiService } from '../../ai/ai.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { MeetingProgressService } from '../progress/meeting-progress.service';
@@ -100,8 +100,12 @@ export class MeetingIngestService {
     await this.queueService.acquireIngestSlot(meetingId);
   }
 
-  private async markMeetingStatus(meetingId: string, aiStatus: string): Promise<void> {
-    await this.persistence.markMeetingStatus(meetingId, aiStatus);
+  private async markMeetingStatus(
+    meetingId: string,
+    aiStatus: string,
+    aiError?: string | null,
+  ): Promise<void> {
+    await this.persistence.markMeetingStatus(meetingId, aiStatus, aiError);
   }
 
   /**
@@ -110,6 +114,10 @@ export class MeetingIngestService {
    */
   private deriveIngestAiStatus(body: Record<string, unknown>): string {
     return this.persistence.deriveIngestAiStatus(body);
+  }
+
+  private deriveFailureReason(body: Record<string, unknown>): string | null {
+    return this.persistence.deriveFailureReason(body);
   }
 
   /** Efface les champs IA en BDD uniquement si cette ingestion n’a pas produit de transcript. */
@@ -137,6 +145,76 @@ export class MeetingIngestService {
     );
   }
 
+  private readOptionalNumber(value: unknown): number | undefined {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return value;
+    }
+    if (typeof value === 'string' && value.trim()) {
+      const parsed = Number.parseFloat(value);
+      if (Number.isFinite(parsed)) {
+        return parsed;
+      }
+    }
+    return undefined;
+  }
+
+  private async waitForPipelineJob(meetingId: string, jobId: string) {
+    const pollMs = Number.parseInt(process.env.MEETING_PIPELINE_JOB_POLL_MS ?? '3000', 10) || 3000;
+    const maxMs =
+      Number.parseInt(process.env.MEETING_PIPELINE_JOB_TIMEOUT_MS ?? '86400000', 10) || 86400000;
+    const maxConsecutiveNulls = 3;
+    const startedAt = Date.now();
+    let lastStep = '';
+    let consecutiveNulls = 0;
+
+    while (Date.now() - startedAt < maxMs) {
+      const status = await this.aiService.getMeetingPipelineJobStatus(jobId);
+      if (!status) {
+        consecutiveNulls++;
+        if (consecutiveNulls >= maxConsecutiveNulls) {
+          throw new Error(`Job IA ${jobId} introuvable après ${maxConsecutiveNulls} tentatives consécutives`);
+        }
+        await new Promise((resolveSleep) => setTimeout(resolveSleep, pollMs));
+        continue;
+      }
+      consecutiveNulls = 0;
+      const state = String(status.state ?? '').toUpperCase();
+      const step = String(status.step ?? state.toLowerCase());
+      const message =
+        String(status.message ?? '').trim() ||
+        (state === 'PENDING'
+          ? 'Job IA en file d’attente…'
+          : state === 'STARTED'
+            ? 'Worker IA démarré…'
+            : 'Traitement IA en cours…');
+      const progressMeta = status.progress as Record<string, unknown> | undefined;
+      const progressPct = this.readOptionalNumber(status.progress_pct ?? progressMeta?.progress_pct);
+      const speakerCount = this.readOptionalNumber(status.speaker_count ?? progressMeta?.speaker_count);
+      const shouldEmit =
+        step !== lastStep ||
+        state === 'PROGRESS' ||
+        progressPct != null ||
+        speakerCount != null;
+      if (shouldEmit) {
+        this.meetingProgress.emit(meetingId, {
+          step,
+          message,
+          ...(progressPct != null ? { progress_pct: progressPct } : {}),
+          ...(speakerCount != null ? { speaker_count: speakerCount } : {}),
+        });
+        lastStep = step;
+      }
+      if (state === 'SUCCESS') {
+        return status;
+      }
+      if (state === 'FAILURE' || state === 'REVOKED' || status.ok === false) {
+        throw new Error(status.error || `Job IA ${jobId} terminé en état ${state}`);
+      }
+      await new Promise((resolveSleep) => setTimeout(resolveSleep, pollMs));
+    }
+    throw new Error(`Job IA ${jobId} trop long ou bloqué après ${Math.round(maxMs / 60000)} min`);
+  }
+
   /**
    * Cœur du pipeline IA : appelle WhisperX (transcription + diarization) et MFCC
    * (embeddings pour matching profils) en parallèle, fusionne les embeddings,
@@ -162,6 +240,8 @@ export class MeetingIngestService {
       ok?: boolean;
       error?: string;
     }>,
+    ownerUserId?: string | null,
+    audioPath?: string,
   ): Promise<{ storedAudioArtifacts: object | undefined }> {
     let storedAudioArtifacts: object | undefined;
 
@@ -176,6 +256,8 @@ export class MeetingIngestService {
     // Sequential by default: parallel WhisperX + /diarize races on torch/torchvision (Windows).
     const parallelWxDiarize =
       (process.env.PARALLEL_WHISPERX_DIARIZE ?? '').trim().toLowerCase() === 'true';
+    const useCelery =
+      (process.env.MEETING_PIPELINE_USE_CELERY ?? 'true').trim().toLowerCase() !== 'false';
     const runWhisperx = () =>
       this.aiPipeline.runWhisperx(
         meetingId,
@@ -195,7 +277,34 @@ export class MeetingIngestService {
 
     let whisperx: Awaited<ReturnType<typeof runWhisperx>>;
     let diarize: Awaited<ReturnType<typeof runDiarize>>;
-    if (parallelWxDiarize) {
+    if (useCelery && audioPath) {
+      const job = await this.aiService.submitMeetingPipelineJob({
+        meeting_id: meetingId,
+        audio_path: audioPath,
+        filename,
+        language: whisperxLanguage,
+        expected_speakers: expectedSpeakers,
+        storage_dir: resolve(MEETING_STORAGE_DIR),
+        run_artifacts: true,
+      });
+      if (!job?.ok || !job.job_id) {
+        throw new Error(job?.error || 'Impossible de soumettre le job Celery du pipeline IA');
+      }
+      body.ai_job_id = job.job_id;
+      this.meetingProgress.emit(meetingId, {
+        step: 'queued',
+        message: `Job IA soumis au worker (${job.job_id}).`,
+      });
+      const jobResult = await this.waitForPipelineJob(meetingId, job.job_id);
+      whisperx = (jobResult.result?.whisperx ?? null) as Awaited<ReturnType<typeof runWhisperx>>;
+      diarize = (jobResult.result?.diarize ?? null) as Awaited<ReturnType<typeof runDiarize>>;
+      if (jobResult.result?.audio_artifacts?.ok && jobResult.result.audio_artifacts.manifest) {
+        storedAudioArtifacts = jobResult.result.audio_artifacts.manifest as object;
+      }
+      if (jobResult.result?.metrics) {
+        body.celery_metrics = jobResult.result.metrics;
+      }
+    } else if (parallelWxDiarize) {
       [whisperx, diarize] = await Promise.all([runWhisperx(), runDiarize()]);
     } else {
       this.meetingProgress.emit(meetingId, {
@@ -258,7 +367,7 @@ export class MeetingIngestService {
       });
     }
 
-    const enriched = await enrichSpeakersAfterDiarization(this.prisma, diarizeLike);
+    const enriched = await enrichSpeakersAfterDiarization(this.prisma, diarizeLike, ownerUserId);
     if (enriched.speaker_matching) {
       body.speaker_matching = enriched.speaker_matching;
     }
@@ -284,7 +393,7 @@ export class MeetingIngestService {
       { identity_confidence: number | null; identity_mode: 'auto_assign' | 'suggest' | 'needs_review' }
     >;
 
-    if (whisperx?.ok && derivedDiarizationSegments.length > 0) {
+    if (whisperx?.ok && derivedDiarizationSegments.length > 0 && !storedAudioArtifacts) {
       stageEvents.push({ stage: 'audio_artifacts_phase1', started_at_ms: Date.now() });
       const artStart = Date.now();
       const { manifest } = await this.exportAudioArtifactsPhase1(
@@ -389,11 +498,13 @@ export class MeetingIngestService {
       } else {
         body.transcript_error =
           'Transcription vide : aucun texte exploitable dans les segments du pipeline WhisperX.';
+        body.ai_error = body.transcript_error;
         transcribeEv.ended_at_ms = Date.now();
         transcribeEv.ok = false;
       }
     } else {
       body.transcript_error = whisperx?.error ?? 'Échec pipeline WhisperX côté service IA';
+      body.ai_error = body.transcript_error;
       transcribeEv.ended_at_ms = Date.now();
       transcribeEv.ok = false;
     }
@@ -430,7 +541,7 @@ export class MeetingIngestService {
       const ext = '.wav';
       const unique = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       const filename = `meeting-${unique}${ext}`;
-      const filePath = join(MEETING_STORAGE_DIR, filename);
+      const filePath = resolve(MEETING_STORAGE_DIR, filename);
       const wavBuffer = await convertAnyAudioToWav(file.buffer);
       await writeFile(filePath, wavBuffer);
 
@@ -492,6 +603,8 @@ export class MeetingIngestService {
           body,
           timingsMs,
           stageEvents,
+          effectiveUserId,
+          filePath,
         );
         storedAudioArtifacts = up.storedAudioArtifacts;
         if (storedAudioArtifacts !== undefined) {
@@ -565,6 +678,7 @@ export class MeetingIngestService {
           (e as any)?.stack,
         );
         body.db_error = `${code} ${msg} ${JSON.stringify(meta)}`;
+        body.ai_error = body.db_error;
         timingsMs.total = elapsedMs(requestStartMs);
         stageEvents[stageEvents.length - 1].ended_at_ms = Date.now();
         stageEvents[stageEvents.length - 1].ok = false;
@@ -580,7 +694,7 @@ export class MeetingIngestService {
           message: 'L’enregistrement n’a pas pu être sauvegardé. Vous pouvez réessayer.',
           done: true,
         });
-        await this.markMeetingStatus(meetingId, 'error');
+        await this.markMeetingStatus(meetingId, 'error', this.deriveFailureReason(body));
       }
       return body;
     } finally {
@@ -604,7 +718,7 @@ export class MeetingIngestService {
       return;
     }
 
-    const filePath = join(MEETING_STORAGE_DIR, basename(meeting.file.replace(/\\/g, '/')));
+    const filePath = resolve(MEETING_STORAGE_DIR, basename(meeting.file.replace(/\\/g, '/')));
     if (!existsSync(filePath)) {
       if (this.isCurrentReprocessRun(meetingId, runId)) {
         await this.markMeetingStatus(meetingId, 'error');
@@ -656,6 +770,8 @@ export class MeetingIngestService {
         body,
         timingsMs,
         stageEvents,
+        meeting.userId,
+        filePath,
       );
 
       if (!this.isCurrentReprocessRun(meetingId, runId)) return;
@@ -711,12 +827,12 @@ export class MeetingIngestService {
       await this.prisma.meeting
         .update({
           where: { id: meetingId },
-          data: { aiCalled: true, aiStatus: 'error' },
+          data: { aiCalled: true, aiStatus: 'error', aiError: msg.slice(0, 4000) } as any,
         })
         .catch(() => undefined);
       this.meetingProgress.emit(meetingId, {
         step: 'error',
-        message: 'Le retraitement a échoué. Vérifiez les logs et réessayez.',
+        message: `Le retraitement a échoué : ${msg}`,
         done: true,
       });
     } finally {

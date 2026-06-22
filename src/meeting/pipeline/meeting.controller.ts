@@ -4,6 +4,7 @@ import {
   BadRequestException,
   Controller,
   Delete,
+  ForbiddenException,
   Get,
   NotFoundException,
   Param,
@@ -81,9 +82,13 @@ export class MeetingController {
   }
 
   private resolveChatUserId(req: Request, meetingUserId: string | null | undefined): string {
+    const authUserId = (req.authUserId ?? '').trim();
+    if (authUserId) {
+      return authUserId;
+    }
     const secret = process.env.CLERK_SECRET_KEY?.trim();
     if (secret) {
-      return req.authUserId ?? 'default-user';
+      throw new UnauthorizedException();
     }
     return (meetingUserId ?? '').trim() || 'default-user';
   }
@@ -152,6 +157,7 @@ export class MeetingController {
       summary: meeting?.summary ?? null,
       structured: meeting?.structured ?? null,
       aiStatus: meeting?.aiStatus,
+      aiError: (meeting as any)?.aiError ?? null,
       createdAt: meeting?.createdAt,
       unknownSpeakers: speakerLists.unknown_speakers,
       pendingSpeakerMatches: speakerLists.pending_speaker_matches,
@@ -203,7 +209,7 @@ export class MeetingController {
     const allowForce = force === 'true' || force === '1';
     const claim = await this.prisma.meeting.updateMany({
       where: { id, NOT: { aiStatus: 'processing' } },
-      data: { aiCalled: true, aiStatus: 'processing' },
+      data: { aiCalled: true, aiStatus: 'processing', aiError: null } as any,
     });
     if (claim.count === 0) {
       if (!allowForce) {
@@ -211,11 +217,12 @@ export class MeetingController {
       }
       await this.prisma.meeting.update({
         where: { id },
-        data: { aiCalled: true, aiStatus: 'processing' },
+        data: { aiCalled: true, aiStatus: 'processing', aiError: null } as any,
       });
     }
 
     const runId = this.meetingIngest.startReprocessRun(id);
+    this.meetingProgress.reset(id);
     this.meetingProgress.emit(id, {
       step: 'queued',
       message: 'Retraitement lancé — préparation du pipeline IA…',
@@ -396,6 +403,12 @@ export class MeetingController {
       `meeting-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
     const existing = await this.prisma.meeting.findUnique({ where: { id: meetingId } });
+
+    // Ownership guard: a client-supplied ID must not overwrite another user's record.
+    if (existing && existing.userId && existing.userId !== effectiveUserId) {
+      throw new ForbiddenException('Accès refusé : cette réunion appartient à un autre utilisateur');
+    }
+
     if (existing?.aiStatus === 'processing' || existing?.aiStatus === 'queued') {
       return {
         ok: true,
@@ -418,7 +431,8 @@ export class MeetingController {
         lang: (body?.lang ?? 'auto') || 'auto',
         aiCalled: true,
         aiStatus: 'queued',
-      },
+        aiError: null,
+      } as any,
       update: {
         title: body?.title ?? undefined,
         userId: effectiveUserId,
@@ -428,7 +442,8 @@ export class MeetingController {
         lang: (body?.lang ?? 'auto') || 'auto',
         aiCalled: true,
         aiStatus: 'queued',
-      },
+        aiError: null,
+      } as any,
     });
 
     void this.meetingIngest.ingestFromUpload({
@@ -453,12 +468,12 @@ export class MeetingController {
       await this.prisma.meeting
         .update({
           where: { id: meetingId },
-          data: { aiCalled: true, aiStatus: 'error' },
+          data: { aiCalled: true, aiStatus: 'error', aiError: msg.slice(0, 4000) } as any,
         })
         .catch(() => undefined);
       this.meetingProgress.emit(meetingId, {
         step: 'error',
-        message: 'Le traitement en arrière-plan a échoué. Vous pouvez relancer depuis l’historique.',
+        message: `Le traitement en arrière-plan a échoué : ${msg}`,
         done: true,
       });
       console.error(`[MeetingController] Background ingest failed for ${meetingId}:`, msg);

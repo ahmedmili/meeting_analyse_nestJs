@@ -35,6 +35,8 @@ export interface SpeakerInfo {
   /** Service Python (fichier JSON ou PostgreSQL côté Python) */
   profile_match_source?: SpeakerProfileMatchSource | null;
   voice_embedding_pipeline?: SpeakerVoiceEmbeddingPipeline | null;
+  mapped_mfcc_speaker?: string | null;
+  mapping_overlap_s?: number | null;
 }
 
 export interface DiarizeResponse {
@@ -77,6 +79,34 @@ export interface WhisperxPipelineResponse {
 export interface AudioArtifactsExportResponse {
   ok: boolean;
   manifest?: Record<string, unknown>;
+  error?: string;
+}
+
+export interface MeetingPipelineJobSubmitResponse {
+  ok: boolean;
+  job_id?: string;
+  state?: string;
+  message?: string;
+  error?: string;
+}
+
+export interface MeetingPipelineJobStatusResponse {
+  ok: boolean;
+  job_id: string;
+  state: 'PENDING' | 'STARTED' | 'PROGRESS' | 'SUCCESS' | 'FAILURE' | 'REVOKED' | string;
+  step?: string | null;
+  message?: string | null;
+  progress_pct?: number | null;
+  speaker_count?: number | null;
+  progress?: Record<string, unknown>;
+  result?: {
+    ok?: boolean;
+    whisperx?: WhisperxPipelineResponse | null;
+    diarize?: DiarizeResponse | null;
+    audio_artifacts?: AudioArtifactsExportResponse | null;
+    metrics?: Record<string, unknown>;
+    error?: string;
+  };
   error?: string;
 }
 
@@ -158,6 +188,52 @@ export class AiService {
     return AI_SERVICE_URL.replace(/\/$/, '');
   }
 
+  async submitMeetingPipelineJob(payload: {
+    meeting_id: string;
+    audio_path: string;
+    filename: string;
+    language?: string;
+    expected_speakers?: number;
+    storage_dir?: string;
+    run_artifacts?: boolean;
+  }): Promise<MeetingPipelineJobSubmitResponse | null> {
+    if (!this.baseUrl) return null;
+    try {
+      return await this._requestJson<MeetingPipelineJobSubmitResponse>(
+        `${this.baseUrl}/api/jobs/meeting-pipeline`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        'whisperx_pipeline',
+        0,
+        Number.parseInt(process.env.AI_TIMEOUT_JOB_SUBMIT_MS ?? '15000', 10) || 15000,
+      );
+    } catch (e) {
+      const err = e instanceof Error ? e.message : String(e);
+      console.log('[AI] submitMeetingPipelineJob exception:', err);
+      return { ok: false, error: err };
+    }
+  }
+
+  async getMeetingPipelineJobStatus(jobId: string): Promise<MeetingPipelineJobStatusResponse | null> {
+    if (!this.baseUrl || !jobId) return null;
+    try {
+      return await this._requestJson<MeetingPipelineJobStatusResponse>(
+        `${this.baseUrl}/api/jobs/${encodeURIComponent(jobId)}`,
+        { method: 'GET' },
+        'health',
+        0,
+        Number.parseInt(process.env.AI_TIMEOUT_JOB_STATUS_MS ?? '10000', 10) || 10000,
+      );
+    } catch (e) {
+      const err = e instanceof Error ? e.message : String(e);
+      console.log('[AI] getMeetingPipelineJobStatus exception:', err);
+      return { ok: false, job_id: jobId, state: 'FAILURE', error: err };
+    }
+  }
+
   isAvailable(): boolean {
     return !!this.baseUrl;
   }
@@ -180,7 +256,10 @@ export class AiService {
     }
   }
 
-  private _resolveTimeoutMs(stage: AiStage): number {
+  private _resolveTimeoutMs(stage: AiStage, overrideMs?: number): number {
+    if (Number.isFinite(overrideMs) && (overrideMs as number) > 0) {
+      return Math.round(overrideMs as number);
+    }
     const byStage: Record<AiStage, number> = {
       health: Number.parseInt(process.env.AI_TIMEOUT_HEALTH_MS ?? '4000', 10) || 4000,
       diarize: Number.parseInt(process.env.AI_TIMEOUT_DIARIZE_MS ?? '240000', 10) || 240000,
@@ -193,6 +272,51 @@ export class AiService {
       artifacts: Number.parseInt(process.env.AI_TIMEOUT_ARTIFACTS_MS ?? '1200000', 10) || 1200000,
     };
     return byStage[stage];
+  }
+
+  private _estimateWavDurationSeconds(buffer: Buffer): number | null {
+    if (buffer.length < 44) return null;
+    if (buffer.toString('ascii', 0, 4) !== 'RIFF' || buffer.toString('ascii', 8, 12) !== 'WAVE') {
+      return null;
+    }
+
+    let offset = 12;
+    let byteRate = 0;
+    let dataSize = 0;
+    while (offset + 8 <= buffer.length) {
+      const chunkId = buffer.toString('ascii', offset, offset + 4);
+      const chunkSize = buffer.readUInt32LE(offset + 4);
+      const chunkDataStart = offset + 8;
+
+      if (chunkId === 'fmt ' && chunkSize >= 16 && chunkDataStart + 16 <= buffer.length) {
+        byteRate = buffer.readUInt32LE(chunkDataStart + 8);
+      } else if (chunkId === 'data') {
+        dataSize = chunkSize;
+        break;
+      }
+
+      if (chunkDataStart + chunkSize > buffer.length) break;
+      offset = chunkDataStart + chunkSize + (chunkSize % 2);
+    }
+
+    if (!byteRate || !dataSize) return null;
+    const duration = dataSize / byteRate;
+    return Number.isFinite(duration) && duration > 0 ? duration : null;
+  }
+
+  private _resolveWhisperxTimeoutMs(buffer: Buffer): number {
+    const baseMs = this._resolveTimeoutMs('whisperx_pipeline');
+    const durationS = this._estimateWavDurationSeconds(buffer);
+    if (!durationS) return baseMs;
+
+    const realtimeFactor =
+      Number.parseFloat(process.env.AI_TIMEOUT_WHISPERX_REALTIME_FACTOR ?? '30') || 30;
+    const overheadMs =
+      Number.parseInt(process.env.AI_TIMEOUT_WHISPERX_OVERHEAD_MS ?? '900000', 10) || 900000;
+    const maxMs =
+      Number.parseInt(process.env.AI_TIMEOUT_WHISPERX_MAX_MS ?? '86400000', 10) || 86400000;
+    const estimatedMs = Math.ceil(durationS * realtimeFactor * 1000 + overheadMs);
+    return Math.min(Math.max(baseMs, estimatedMs), maxMs);
   }
 
   /** Node fetch (undici) defaults bodyTimeout to 300s — too short for WhisperX on CPU. */
@@ -235,9 +359,10 @@ export class AiService {
     init: RequestInit,
     stage: AiStage,
     retries?: number,
+    timeoutOverrideMs?: number,
   ): Promise<T> {
     let lastError: unknown;
-    const timeoutMs = this._resolveTimeoutMs(stage);
+    const timeoutMs = this._resolveTimeoutMs(stage, timeoutOverrideMs);
     const maxRetries = retries ?? this._resolveHttpRetries(stage);
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       const controller = new AbortController();
@@ -319,10 +444,19 @@ export class AiService {
       if (Number.isFinite(opts?.maxSpeakers) && (opts!.maxSpeakers as number) >= 1) {
         form.append('max_speakers', String(opts!.maxSpeakers));
       }
+      const timeoutMs = this._resolveWhisperxTimeoutMs(buffer);
+      console.log(
+        '[AI] WhisperX timeout budget:',
+        `${Math.round(timeoutMs / 60000)}min`,
+        'fichier:',
+        filename,
+      );
       const json = await this._requestJson<WhisperxPipelineResponse>(
         url,
         { method: 'POST', body: form },
         'whisperx_pipeline',
+        undefined,
+        timeoutMs,
       );
       if (json.ok) {
         console.log(

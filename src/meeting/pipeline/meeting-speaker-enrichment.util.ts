@@ -57,13 +57,14 @@ function toIdentityMode(confidence: number | null | undefined): 'auto_assign' | 
 export async function enrichSpeakersAfterDiarization(
   prisma: PrismaService,
   diarize: DiarizationResultLike | null | undefined,
+  ownerUserId?: string | null,
 ): Promise<EnrichedSpeakersForPipeline> {
   const d = diarize ?? {};
   let speakerInfo: Record<string, SpeakerInfo> = d.ok
     ? { ...(d.speaker_info as Record<string, SpeakerInfo> | undefined) }
     : {};
   if (d.ok && Object.keys(speakerInfo).length > 0) {
-    speakerInfo = await enrichSpeakerInfoFromPrisma(prisma, speakerInfo);
+    speakerInfo = await enrichSpeakerInfoFromPrisma(prisma, speakerInfo, ownerUserId);
   }
 
   let speakerMatching: EnrichedSpeakersForPipeline['speaker_matching'] = null;

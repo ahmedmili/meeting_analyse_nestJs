@@ -74,6 +74,47 @@ describe('whisperx-pipeline-mapper', () => {
       expect(merged.SPEAKER_00?.name).toBe('Alice');
       expect(merged.SPEAKER_01?.name).toBe('Bob');
     });
+
+    it('preserves unmapped MFCC clusters for later speaker review', () => {
+      const whisperxSegments = [
+        { start: 0, end: 4, speaker: 'SPEAKER_00', text: 'a' },
+      ];
+      const diarize = {
+        ok: true,
+        diarization_segments: [
+          { start_s: 0, end_s: 4, speaker: 'SPEAKER_0' },
+          { start_s: 4, end_s: 8, speaker: 'SPEAKER_1' },
+        ],
+        speaker_info: {
+          SPEAKER_0: {
+            name: 'Alice',
+            profile_id: 'p-alice',
+            confidence: 0.95,
+            embedding: [1],
+            identity_mode: 'auto_assign' as const,
+            profile_match_source: 'python' as const,
+            voice_embedding_pipeline: 'python_mfcc' as const,
+          },
+          SPEAKER_1: {
+            name: 'Bob',
+            profile_id: 'p-bob',
+            confidence: 0.94,
+            embedding: [2],
+            identity_mode: 'auto_assign' as const,
+            profile_match_source: 'python' as const,
+            voice_embedding_pipeline: 'python_mfcc' as const,
+          },
+        },
+      } satisfies DiarizeResponse;
+
+      const merged = mergeMfccEmbeddingsIntoWhisperxSpeakers(whisperxSegments, diarize);
+      expect(merged.SPEAKER_00?.name).toBe('Alice');
+      expect(merged.SPEAKER_00?.mapped_mfcc_speaker).toBe('SPEAKER_0');
+      expect(merged.SPEAKER_1?.name).toBeNull();
+      expect(merged.SPEAKER_1?.profile_id).toBeNull();
+      expect(merged.SPEAKER_1?.embedding).toEqual([2]);
+      expect(merged.SPEAKER_1?.identity_mode).toBe('needs_review');
+    });
   });
 
   describe('whisperxToDiarizationSegments', () => {

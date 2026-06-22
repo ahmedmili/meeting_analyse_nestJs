@@ -74,16 +74,17 @@ export class MeetingsController {
           summaryModel: true,
           detectedLanguage: true,
           aiStatus: true,
+          aiError: true,
           transcript: true,
           createdAt: true,
-        },
+        } as any,
       }),
     ]);
 
     const mappedItems = items.map((m) => ({
       ...m,
       transcript: undefined,
-      hasIaContent: Boolean((m.transcript ?? '').trim()),
+      hasIaContent: Boolean(String((m as any).transcript ?? '').trim()),
     }));
 
     return {
