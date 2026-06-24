@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 import { existsSync } from 'fs';
 import { readFile, writeFile } from 'fs/promises';
 import { basename, join, resolve } from 'path';
@@ -19,7 +20,12 @@ import {
   whisperxToDiarizationResultLike,
   whisperxToDiarizationSegments,
 } from './whisperx-pipeline-mapper.util';
-import { convertAnyAudioToWav, ensureMeetingStorageDir, MEETING_STORAGE_DIR } from '../shared';
+import {
+  convertAnyAudioToWav,
+  ensureMeetingStorageDir,
+  MEETING_STORAGE_DIR,
+  SavedMeetingAudio,
+} from '../shared';
 import { MeetingIngestQueueService } from './meeting-ingest-queue.service';
 import { MeetingPersistenceService } from './meeting-persistence.service';
 import { MeetingPipelineLogger } from './meeting-pipeline-logger.service';
@@ -37,6 +43,8 @@ function sanitizeAsrText(text: string): string {
 
 export type MeetingIngestUploadParams = {
   file: Express.Multer.File;
+  /** Optional pre-saved WAV — when supplied, ingest skips the convert+write step (audio is already on disk). */
+  preparedAudio?: SavedMeetingAudio;
   effectiveUserId: string;
   effectiveSummaryModel: string;
   title: string;
@@ -162,7 +170,8 @@ export class MeetingIngestService {
     const pollMs = Number.parseInt(process.env.MEETING_PIPELINE_JOB_POLL_MS ?? '3000', 10) || 3000;
     const maxMs =
       Number.parseInt(process.env.MEETING_PIPELINE_JOB_TIMEOUT_MS ?? '86400000', 10) || 86400000;
-    const maxConsecutiveNulls = 3;
+    const maxConsecutiveNulls =
+      Number.parseInt(process.env.MEETING_PIPELINE_JOB_NULL_RETRIES ?? '20', 10) || 20;
     const startedAt = Date.now();
     let lastStep = '';
     let consecutiveNulls = 0;
@@ -205,7 +214,21 @@ export class MeetingIngestService {
         lastStep = step;
       }
       if (state === 'SUCCESS') {
-        return status;
+        if (status.result?.whisperx != null || status.result?.diarize != null) {
+          return status;
+        }
+        const resultRetries =
+          Number.parseInt(process.env.MEETING_PIPELINE_JOB_RESULT_RETRIES ?? '5', 10) || 5;
+        for (let attempt = 0; attempt < resultRetries; attempt++) {
+          const full = await this.aiService.getMeetingPipelineJobResult(jobId);
+          if (full?.state?.toUpperCase() === 'SUCCESS' && full.result) {
+            return full;
+          }
+          await new Promise((resolveSleep) => setTimeout(resolveSleep, pollMs));
+        }
+        throw new Error(
+          `Job IA ${jobId} terminé (SUCCESS) mais le résultat Celery est illisible après ${resultRetries} tentatives`,
+        );
       }
       if (state === 'FAILURE' || state === 'REVOKED' || status.ok === false) {
         throw new Error(status.error || `Job IA ${jobId} terminé en état ${state}`);
@@ -224,12 +247,12 @@ export class MeetingIngestService {
    * Met à jour `body` en place (mêmes clés que l'ancienne pipeline pour ne pas
    * casser le frontend Angular ni la persistance Prisma).
    */
-  async applyWhisperxPipeline(
+  /** Dispatch WhisperX + diarize via Celery, parallel, or sequential paths. */
+  private async runTranscribeAndDiarize(
     meetingId: string,
     wavBuffer: Buffer,
     filename: string,
     whisperxLanguage: string | undefined,
-    meetingDate: string,
     expectedSpeakers: number | undefined,
     body: Record<string, unknown>,
     timingsMs: Record<string, number>,
@@ -240,9 +263,12 @@ export class MeetingIngestService {
       ok?: boolean;
       error?: string;
     }>,
-    ownerUserId?: string | null,
     audioPath?: string,
-  ): Promise<{ storedAudioArtifacts: object | undefined }> {
+  ): Promise<{
+    whisperx: Awaited<ReturnType<MeetingAiPipelineService['runWhisperx']>>;
+    diarize: Awaited<ReturnType<MeetingAiPipelineService['runDiarize']>>;
+    storedAudioArtifacts: object | undefined;
+  }> {
     let storedAudioArtifacts: object | undefined;
 
     const parallelStart = Date.now();
@@ -253,27 +279,14 @@ export class MeetingIngestService {
       message:
         'Nous analysons les locuteurs et transcrivons chaque intervention (pipeline WhisperX)…',
     });
-    // Sequential by default: parallel WhisperX + /diarize races on torch/torchvision (Windows).
     const parallelWxDiarize =
       (process.env.PARALLEL_WHISPERX_DIARIZE ?? '').trim().toLowerCase() === 'true';
     const useCelery =
       (process.env.MEETING_PIPELINE_USE_CELERY ?? 'true').trim().toLowerCase() !== 'false';
     const runWhisperx = () =>
-      this.aiPipeline.runWhisperx(
-        meetingId,
-        wavBuffer,
-        filename,
-        whisperxLanguage,
-        expectedSpeakers,
-      );
+      this.aiPipeline.runWhisperx(meetingId, wavBuffer, filename, whisperxLanguage, expectedSpeakers);
     const runDiarize = () =>
-      this.aiPipeline.runDiarize(
-        meetingId,
-        wavBuffer,
-        filename,
-        expectedSpeakers,
-        !parallelWxDiarize,
-      );
+      this.aiPipeline.runDiarize(meetingId, wavBuffer, filename, expectedSpeakers, !parallelWxDiarize);
 
     let whisperx: Awaited<ReturnType<typeof runWhisperx>>;
     let diarize: Awaited<ReturnType<typeof runDiarize>>;
@@ -313,17 +326,12 @@ export class MeetingIngestService {
           'Transcription WhisperX en cours (5 à 15 min selon la durée de l’audio, ne fermez pas l’application)…',
       });
       whisperx = await runWhisperx();
-      if (whisperx?.ok) {
-        this.meetingProgress.emit(meetingId, {
-          step: 'diarize',
-          message: 'Transcription terminée. Analyse des voix et rapprochement des profils…',
-        });
-      } else {
-        this.meetingProgress.emit(meetingId, {
-          step: 'diarize',
-          message: 'WhisperX incomplet — tentative d’analyse des voix en secours…',
-        });
-      }
+      this.meetingProgress.emit(meetingId, {
+        step: 'diarize',
+        message: whisperx?.ok
+          ? 'Transcription terminée. Analyse des voix et rapprochement des profils…'
+          : 'WhisperX incomplet — tentative d’analyse des voix en secours…',
+      });
       diarize = await runDiarize();
     }
     if (whisperx && (whisperx as { preprocess_meta?: unknown }).preprocess_meta) {
@@ -346,6 +354,42 @@ export class MeetingIngestService {
       diaEv.ok = !!diarize?.ok;
       if (!diarize?.ok) diaEv.error = diarize?.error;
     }
+
+    return { whisperx, diarize, storedAudioArtifacts };
+  }
+
+  async applyWhisperxPipeline(
+    meetingId: string,
+    wavBuffer: Buffer,
+    filename: string,
+    whisperxLanguage: string | undefined,
+    meetingDate: string,
+    expectedSpeakers: number | undefined,
+    body: Record<string, unknown>,
+    timingsMs: Record<string, number>,
+    stageEvents: Array<{
+      stage: string;
+      started_at_ms: number;
+      ended_at_ms?: number;
+      ok?: boolean;
+      error?: string;
+    }>,
+    ownerUserId?: string | null,
+    audioPath?: string,
+  ): Promise<{ storedAudioArtifacts: object | undefined }> {
+    const { whisperx, diarize, storedAudioArtifacts: initialArtifacts } =
+      await this.runTranscribeAndDiarize(
+        meetingId,
+        wavBuffer,
+        filename,
+        whisperxLanguage,
+        expectedSpeakers,
+        body,
+        timingsMs,
+        stageEvents,
+        audioPath,
+      );
+    let storedAudioArtifacts = initialArtifacts;
 
     const enrichedSpeakerInfo = mergeMfccEmbeddingsIntoWhisperxSpeakers(
       whisperx?.segments ?? [],
@@ -415,6 +459,42 @@ export class MeetingIngestService {
       }
     }
 
+    await this.summarizeAndStructure(
+      meetingId,
+      whisperx,
+      whisperxLanguage,
+      meetingDate,
+      body,
+      timingsMs,
+      stageEvents,
+      nameMap,
+      identityBySpeaker,
+    );
+
+    return { storedAudioArtifacts };
+  }
+
+  /** Build transcript from WhisperX segments then run summarize + structured AI calls. */
+  private async summarizeAndStructure(
+    meetingId: string,
+    whisperx: Awaited<ReturnType<MeetingAiPipelineService['runWhisperx']>>,
+    whisperxLanguage: string | undefined,
+    meetingDate: string,
+    body: Record<string, unknown>,
+    timingsMs: Record<string, number>,
+    stageEvents: Array<{
+      stage: string;
+      started_at_ms: number;
+      ended_at_ms?: number;
+      ok?: boolean;
+      error?: string;
+    }>,
+    nameMap: Record<string, string>,
+    identityBySpeaker: Record<
+      string,
+      { identity_confidence: number | null; identity_mode: 'auto_assign' | 'suggest' | 'needs_review' }
+    >,
+  ): Promise<void> {
     stageEvents.push({ stage: 'transcribe', started_at_ms: Date.now() });
     this.meetingProgress.emit(meetingId, {
       step: 'transcribe',
@@ -422,94 +502,87 @@ export class MeetingIngestService {
     });
     const transcribeEv = stageEvents[stageEvents.length - 1];
 
-    if (whisperx?.ok) {
-      const { transcriptText, diarizedRows } = buildTranscriptAndDiarizedFromWhisperx(
-        whisperx ?? undefined,
-        sanitizeAsrText,
-        nameMap,
-        identityBySpeaker,
-      );
-      body.detected_language = whisperx.language ?? whisperxLanguage;
-      const elapsedWx = whisperx.metrics?.elapsed_s;
-      body.transcript_processing_seconds =
-        typeof elapsedWx === 'number' ? elapsedWx : timingsMs.whisperx_pipeline / 1000;
-
-      if (transcriptText.length > 0) {
-        body.transcript = transcriptText;
-        body.diarized_transcript = diarizedRows;
-
-        const summarizeStartMs = Date.now();
-        const structuredLang = resolveStructuredLanguage(
-          body.detected_language as string | undefined,
-          whisperxLanguage,
-        );
-        stageEvents.push({ stage: 'structured', started_at_ms: Date.now() });
-        stageEvents.push({ stage: 'summarize', started_at_ms: Date.now() });
-        this.meetingProgress.emit(meetingId, {
-          step: 'summary',
-          message: 'Nous rédigeons le résumé et les points clés…',
-        });
-        const sumEv = stageEvents.find((e) => e.stage === 'summarize');
-        const summarize = await this.aiPipeline.runSummarize(transcriptText, structuredLang);
-        if (sumEv) {
-          sumEv.ended_at_ms = Date.now();
-          sumEv.ok = !!summarize?.ok;
-        }
-        this.meetingProgress.emit(meetingId, {
-          step: 'highlights',
-          message: 'Nous repérons les points importants, les actions à suivre et les décisions…',
-        });
-        const structured = await this.aiPipeline.runStructured(meetingId, transcriptText, structuredLang);
-        timingsMs.summarize_structured = elapsedMs(summarizeStartMs);
-        const structEv = stageEvents.find((e) => e.stage === 'structured');
-        if (structEv) {
-          structEv.ended_at_ms = Date.now();
-          structEv.ok = !!structured?.ok;
-        }
-
-        const summaryBody = resolveIngestSummaryBody(transcriptText, summarize);
-        body.summary = buildSummaryTemplate(
-          body.title as string,
-          meetingDate,
-          String(body.participants ?? ''),
-          {
-            context: summaryBody.context,
-            key_points: summaryBody.key_points,
-          },
-          summaryBody.modelUsed,
-        );
-
-        if (structured?.ok) {
-          body.structured = {
-            key_points: structured.key_points ?? [],
-            actions: structured.actions ?? [],
-            decisions: structured.decisions ?? [],
-            ...(body.capture_metadata
-              ? { capture_metadata: body.capture_metadata as object }
-              : {}),
-            ...(body.preprocess_meta
-              ? { preprocess_meta: body.preprocess_meta as object }
-              : {}),
-          };
-        }
-
-        transcribeEv.ended_at_ms = Date.now();
-        transcribeEv.ok = true;
-      } else {
-        body.transcript_error =
-          'Transcription vide : aucun texte exploitable dans les segments du pipeline WhisperX.';
-        body.ai_error = body.transcript_error;
-        transcribeEv.ended_at_ms = Date.now();
-        transcribeEv.ok = false;
-      }
-    } else {
+    if (!whisperx?.ok) {
       body.transcript_error = whisperx?.error ?? 'Échec pipeline WhisperX côté service IA';
       body.ai_error = body.transcript_error;
       transcribeEv.ended_at_ms = Date.now();
       transcribeEv.ok = false;
+      return;
     }
 
-    return { storedAudioArtifacts };
+    const { transcriptText, diarizedRows } = buildTranscriptAndDiarizedFromWhisperx(
+      whisperx ?? undefined,
+      sanitizeAsrText,
+      nameMap,
+      identityBySpeaker,
+    );
+    body.detected_language = whisperx.language ?? whisperxLanguage;
+    const elapsedWx = whisperx.metrics?.elapsed_s;
+    body.transcript_processing_seconds =
+      typeof elapsedWx === 'number' ? elapsedWx : timingsMs.whisperx_pipeline / 1000;
+
+    if (transcriptText.length === 0) {
+      body.transcript_error =
+        'Transcription vide : aucun texte exploitable dans les segments du pipeline WhisperX.';
+      body.ai_error = body.transcript_error;
+      transcribeEv.ended_at_ms = Date.now();
+      transcribeEv.ok = false;
+      return;
+    }
+
+    body.transcript = transcriptText;
+    body.diarized_transcript = diarizedRows;
+
+    const summarizeStartMs = Date.now();
+    const structuredLang = resolveStructuredLanguage(
+      body.detected_language as string | undefined,
+      whisperxLanguage,
+    );
+    stageEvents.push({ stage: 'structured', started_at_ms: Date.now() });
+    stageEvents.push({ stage: 'summarize', started_at_ms: Date.now() });
+    this.meetingProgress.emit(meetingId, {
+      step: 'summary',
+      message: 'Nous rédigeons le résumé et les points clés…',
+    });
+    const sumEv = stageEvents.find((e) => e.stage === 'summarize');
+    const summarize = await this.aiPipeline.runSummarize(transcriptText, structuredLang);
+    if (sumEv) {
+      sumEv.ended_at_ms = Date.now();
+      sumEv.ok = !!summarize?.ok;
+    }
+    this.meetingProgress.emit(meetingId, {
+      step: 'highlights',
+      message: 'Nous repérons les points importants, les actions à suivre et les décisions…',
+    });
+    const structured = await this.aiPipeline.runStructured(meetingId, transcriptText, structuredLang);
+    timingsMs.summarize_structured = elapsedMs(summarizeStartMs);
+    const structEv = stageEvents.find((e) => e.stage === 'structured');
+    if (structEv) {
+      structEv.ended_at_ms = Date.now();
+      structEv.ok = !!structured?.ok;
+    }
+
+    const summaryBody = resolveIngestSummaryBody(transcriptText, summarize);
+    body.summary = buildSummaryTemplate(
+      body.title as string,
+      meetingDate,
+      String(body.participants ?? ''),
+      { context: summaryBody.context, key_points: summaryBody.key_points },
+      summaryBody.modelUsed,
+    );
+
+    if (structured?.ok) {
+      body.structured = {
+        key_points: structured.key_points ?? [],
+        actions: structured.actions ?? [],
+        decisions: structured.decisions ?? [],
+        ...(body.capture_metadata ? { capture_metadata: body.capture_metadata as object } : {}),
+        ...(body.preprocess_meta ? { preprocess_meta: body.preprocess_meta as object } : {}),
+      };
+    }
+
+    transcribeEv.ended_at_ms = Date.now();
+    transcribeEv.ok = true;
   }
 
   /**
@@ -519,6 +592,7 @@ export class MeetingIngestService {
   async ingestFromUpload(p: MeetingIngestUploadParams): Promise<Record<string, unknown>> {
     const {
       file,
+      preparedAudio,
       effectiveUserId,
       effectiveSummaryModel,
       title,
@@ -537,15 +611,26 @@ export class MeetingIngestService {
     try {
       await this.markMeetingStatus(clientMeetingId, 'queued');
       await this.acquireIngestSlot(clientMeetingId);
-      ensureMeetingStorageDir();
-      const ext = '.wav';
-      const unique = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      const filename = `meeting-${unique}${ext}`;
-      const filePath = resolve(MEETING_STORAGE_DIR, filename);
-      const wavBuffer = await convertAnyAudioToWav(file.buffer);
-      await writeFile(filePath, wavBuffer);
 
-      const meetingId = (clientMeetingId ?? '').trim() || `meeting-${unique}`;
+      let filename: string;
+      let filePath: string;
+      let wavBuffer: Buffer;
+      if (preparedAudio) {
+        // Controller already converted + persisted the WAV before creating the DB row.
+        filename = preparedAudio.filename;
+        filePath = preparedAudio.filePath;
+        wavBuffer = preparedAudio.wavBuffer;
+      } else {
+        ensureMeetingStorageDir();
+        const unique = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        filename = `meeting-${unique}.wav`;
+        filePath = resolve(MEETING_STORAGE_DIR, filename);
+        wavBuffer = await convertAnyAudioToWav(file.buffer);
+        await writeFile(filePath, wavBuffer);
+      }
+      const fallbackUnique = filename.replace(/^meeting-/, '').replace(/\.wav$/, '');
+
+      const meetingId = (clientMeetingId ?? '').trim() || `meeting-${fallbackUnique}`;
       this.logStructured('log', 'meeting_received', meetingId, {
         file: filename,
         received_format: (actualFormat || format || file.mimetype || '').toLowerCase(),
@@ -580,7 +665,7 @@ export class MeetingIngestService {
         body.capture_metadata = captureMetadata;
       }
 
-      const extLower = ext.toLowerCase();
+      const extLower = '.wav';
       const aiSupportedExt = ['.wav', '.webm', '.mp3', '.ogg', '.m4a', '.flac', '.mp4'];
       if (this.aiPipeline.isAvailable() && aiSupportedExt.includes(extLower)) {
         const aiHealthy = await this.aiPipeline.checkHealth();
@@ -615,7 +700,7 @@ export class MeetingIngestService {
         body.ai_called = false;
         body.ai_skip_reason = !this.aiPipeline.isAvailable()
           ? 'AI_SERVICE_URL not set'
-          : `format ${ext} not supported for AI (use wav, webm, mp3, ogg, m4a)`;
+          : 'format .wav not supported for AI (use wav, webm, mp3, ogg, m4a)';
         body.ai_status = this.deriveIngestAiStatus(body);
       }
 
@@ -671,11 +756,12 @@ export class MeetingIngestService {
         }
       } catch (e: unknown) {
         const msg = e instanceof Error ? e.message : String(e);
-        const code = (e as any)?.code ?? '';
-        const meta = (e as any)?.meta ?? {};
+        const err = (e ?? {}) as { code?: string; meta?: Record<string, unknown>; stack?: string };
+        const code = err.code ?? '';
+        const meta = err.meta ?? {};
         this.pipelineLogger.error(
           `[DB] Sauvegarde échouée pour ${meetingId} — ${code} ${msg}`,
-          (e as any)?.stack,
+          err.stack,
         );
         body.db_error = `${code} ${msg} ${JSON.stringify(meta)}`;
         body.ai_error = body.db_error;
@@ -827,7 +913,7 @@ export class MeetingIngestService {
       await this.prisma.meeting
         .update({
           where: { id: meetingId },
-          data: { aiCalled: true, aiStatus: 'error', aiError: msg.slice(0, 4000) } as any,
+          data: { aiCalled: true, aiStatus: 'error', aiError: msg.slice(0, 4000) } satisfies Prisma.MeetingUpdateInput,
         })
         .catch(() => undefined);
       this.meetingProgress.emit(meetingId, {

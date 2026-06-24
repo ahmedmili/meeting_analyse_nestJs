@@ -176,19 +176,11 @@ export function mergeMfccEmbeddingsIntoWhisperxSpeakers(
     );
   }
 
-  for (const [mfccSpk, mfccInfo] of Object.entries(mfccSpeakerInfo)) {
-    if (usedMfccClusters.has(mfccSpk)) continue;
-    if (!Array.isArray(mfccInfo.embedding) || mfccInfo.embedding.length === 0) continue;
-    if (out[mfccSpk]) continue;
-    out[mfccSpk] = {
-      ...speakerInfoFromMfcc(mfccSpk, mfccInfo, null),
-      name: null,
-      profile_id: null,
-      confidence: null,
-      identity_mode: 'needs_review',
-      profile_match_source: null,
-    };
-  }
+  // Unmatched MFCC clusters are intentionally NOT added to `out`:
+  // they have no WhisperX transcript turns so the user cannot identify them,
+  // and they cause spurious "Identifier les locuteurs" entries in the UI.
+  // Over-segmentation (e.g. k-means finding 5 clusters for 2 real speakers)
+  // is the typical source of these orphan clusters.
   return out;
 }
 

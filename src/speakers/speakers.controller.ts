@@ -17,11 +17,12 @@ import {
   Req,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
+import type { Prisma } from '@prisma/client';
 import type { Request } from 'express';
 import { memoryStorage } from 'multer';
 import { PrismaService } from '../prisma/prisma.service';
 import { AiService } from '../ai/ai.service';
-import { ClerkAuthGuard } from '../auth/clerk-auth.guard';
+import { ClerkAuthGuard, isClerkEnforced } from '../auth';
 import { assertMeetingVisibleToRequester } from '../meeting/shared';
 import { CreateSpeakerDto, EnrollFromMeetingDto, UpdateSpeakerDto } from './dto/speaker.dto';
 
@@ -49,8 +50,7 @@ export class SpeakersController {
 
   private requireAuthenticatedRequester(req: Request): void {
     const forceAuth = (process.env.REQUIRE_AUTH_FOR_SPEAKERS ?? '').toLowerCase() === 'true';
-    const hasClerk = !!(process.env.CLERK_SECRET_KEY ?? '').trim();
-    if ((forceAuth || hasClerk) && !req.authUserId) {
+    if ((forceAuth || isClerkEnforced()) && !req.authUserId) {
       throw new UnauthorizedException('Authentication required for speaker operations');
     }
   }
@@ -159,7 +159,7 @@ export class SpeakersController {
     if (!meeting) {
       return {};
     }
-    assertMeetingVisibleToRequester(req, (meeting as any).userId);
+    assertMeetingVisibleToRequester(req, (meeting as { userId?: string | null }).userId);
 
     const diarizedTranscript = Array.isArray(meeting.diarizedTranscript)
       ? (meeting.diarizedTranscript as Record<string, unknown>[])
@@ -187,14 +187,15 @@ export class SpeakersController {
         ...speakerInfo[speakerId],
         name: speakerName,
         profile_id: profileId,
+        identity_mode: 'user_confirmed',
       };
     }
 
     await this.prisma.meeting.update({
       where: { id: meetingId },
       data: {
-        diarizedTranscript: patchedTranscript as any,
-        ...(speakerInfo ? { speakerInfo: speakerInfo as any } : {}),
+        diarizedTranscript: patchedTranscript as unknown as Prisma.InputJsonValue,
+        ...(speakerInfo ? { speakerInfo: speakerInfo as unknown as Prisma.InputJsonValue } : {}),
       },
     });
 

@@ -11,8 +11,8 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import type { Request } from 'express';
+import { ClerkAuthGuard, isClerkEnforced } from '../../auth';
 import { Public } from '../../auth/public.decorator';
-import { ClerkAuthGuard } from '../../auth/clerk-auth.guard';
 import { Observable, interval, merge } from 'rxjs';
 import { filter, map } from 'rxjs/operators';
 import { MeetingProgressService } from './meeting-progress.service';
@@ -39,9 +39,8 @@ export class MeetingProgressController {
       throw new ServiceUnavailableException('PROGRESS_STREAM_SECRET manquant');
     }
 
-    const clerkSecret = process.env.CLERK_SECRET_KEY?.trim();
     let uid = (req.authUserId ?? '').trim();
-    if (clerkSecret) {
+    if (isClerkEnforced()) {
       if (!uid) {
         throw new UnauthorizedException();
       }

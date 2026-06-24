@@ -1,6 +1,14 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import path from 'path';
 import { Agent, fetch as undiciFetch } from 'undici';
+import { describeErrorChain } from '../meeting/shared';
+
+/** Build an Error that preserves the original cause (ES2021 lib's Error type omits the options arg, so set it manually). */
+function wrapAiError(stage: string, message: string, cause: unknown): Error {
+  const err = new Error(`[AI ${stage}] ${message}`);
+  (err as { cause?: unknown }).cause = cause;
+  return err;
+}
 
 const AI_SERVICE_URL = process.env.AI_SERVICE_URL ?? '';
 
@@ -31,7 +39,7 @@ export interface SpeakerInfo {
   profile_id: string | null;
   confidence: number | null;
   embedding: number[];
-  identity_mode?: 'auto_assign' | 'suggest' | 'needs_review' | null;
+  identity_mode?: 'auto_assign' | 'suggest' | 'needs_review' | 'user_confirmed' | null;
   /** Service Python (fichier JSON ou PostgreSQL côté Python) */
   profile_match_source?: SpeakerProfileMatchSource | null;
   voice_embedding_pipeline?: SpeakerVoiceEmbeddingPipeline | null;
@@ -171,6 +179,7 @@ export interface MeetingChatResponse {
 
 type AiStage =
   | 'health'
+  | 'job_status'
   | 'diarize'
   | 'whisperx_pipeline'
   | 'structured'
@@ -179,10 +188,24 @@ type AiStage =
   | 'speaker'
   | 'artifacts';
 
+function isTransientAiTransportError(message: string): boolean {
+  const m = message.toLowerCase();
+  return (
+    m.includes('und_err_socket') ||
+    m.includes('other side closed') ||
+    m.includes('econnreset') ||
+    m.includes('econnrefused') ||
+    m.includes('fetch failed') ||
+    m.includes('socket hang up') ||
+    m.includes('terminated')
+  );
+}
+
 @Injectable()
 export class AiService {
   private static readonly HTTP_RETRIES = Number.parseInt(process.env.AI_HTTP_RETRIES ?? '2', 10) || 2;
   private static readonly HTTP_BACKOFF_BASE_MS = Number.parseInt(process.env.AI_HTTP_BACKOFF_MS ?? '500', 10) || 500;
+  private readonly logger = new Logger(AiService.name);
 
   private get baseUrl(): string {
     return AI_SERVICE_URL.replace(/\/$/, '');
@@ -212,24 +235,51 @@ export class AiService {
       );
     } catch (e) {
       const err = e instanceof Error ? e.message : String(e);
-      console.log('[AI] submitMeetingPipelineJob exception:', err);
+      this.logger.warn('[AI] submitMeetingPipelineJob exception:', err);
       return { ok: false, error: err };
     }
   }
 
+  /** Poll léger (?lite=1) — sans le payload whisperx/diarize (évite UND_ERR_SOCKET au SUCCESS). */
   async getMeetingPipelineJobStatus(jobId: string): Promise<MeetingPipelineJobStatusResponse | null> {
+    if (!this.baseUrl || !jobId) return null;
+    try {
+      return await this._requestJson<MeetingPipelineJobStatusResponse>(
+        `${this.baseUrl}/api/jobs/${encodeURIComponent(jobId)}?lite=1`,
+        { method: 'GET' },
+        'job_status',
+        2,
+        Number.parseInt(process.env.AI_TIMEOUT_JOB_STATUS_MS ?? '60000', 10) || 60000,
+      );
+    } catch (e) {
+      const err = e instanceof Error ? e.message : String(e);
+      if (isTransientAiTransportError(err)) {
+        this.logger.warn('[AI] getMeetingPipelineJobStatus transient transport error:', err);
+        return null;
+      }
+      this.logger.warn('[AI] getMeetingPipelineJobStatus exception:', err);
+      return { ok: false, job_id: jobId, state: 'FAILURE', error: err };
+    }
+  }
+
+  /** Récupère le résultat complet une fois le job en SUCCESS (appel unique, timeout long). */
+  async getMeetingPipelineJobResult(jobId: string): Promise<MeetingPipelineJobStatusResponse | null> {
     if (!this.baseUrl || !jobId) return null;
     try {
       return await this._requestJson<MeetingPipelineJobStatusResponse>(
         `${this.baseUrl}/api/jobs/${encodeURIComponent(jobId)}`,
         { method: 'GET' },
-        'health',
-        0,
-        Number.parseInt(process.env.AI_TIMEOUT_JOB_STATUS_MS ?? '10000', 10) || 10000,
+        'job_status',
+        1,
+        Number.parseInt(process.env.AI_TIMEOUT_JOB_RESULT_MS ?? '120000', 10) || 120000,
       );
     } catch (e) {
       const err = e instanceof Error ? e.message : String(e);
-      console.log('[AI] getMeetingPipelineJobStatus exception:', err);
+      if (isTransientAiTransportError(err)) {
+        this.logger.warn('[AI] getMeetingPipelineJobResult transient transport error:', err);
+        return null;
+      }
+      this.logger.warn('[AI] getMeetingPipelineJobResult exception:', err);
       return { ok: false, job_id: jobId, state: 'FAILURE', error: err };
     }
   }
@@ -251,7 +301,7 @@ export class AiService {
       );
       return res?.status === 'ok';
     } catch (e) {
-      console.log('[AI] health check failed:', e instanceof Error ? e.message : e);
+      this.logger.warn('[AI] health check failed:', e instanceof Error ? e.message : e);
       return false;
     }
   }
@@ -262,6 +312,7 @@ export class AiService {
     }
     const byStage: Record<AiStage, number> = {
       health: Number.parseInt(process.env.AI_TIMEOUT_HEALTH_MS ?? '4000', 10) || 4000,
+      job_status: Number.parseInt(process.env.AI_TIMEOUT_JOB_STATUS_MS ?? '60000', 10) || 60000,
       diarize: Number.parseInt(process.env.AI_TIMEOUT_DIARIZE_MS ?? '240000', 10) || 240000,
       whisperx_pipeline:
         Number.parseInt(process.env.AI_TIMEOUT_WHISPERX_PIPELINE_MS ?? '1200000', 10) || 1200000,
@@ -380,23 +431,24 @@ export class AiService {
         return (await res.json()) as T;
       } catch (error) {
         lastError = error;
-        const msg = error instanceof Error ? error.message : String(error);
+        const msg = describeErrorChain(error);
         const isTimeout =
           msg.includes('timeout') || msg.includes('aborted') || msg.includes('AbortError');
         if (attempt < maxRetries && !isTimeout) {
           const jitter = Math.floor(Math.random() * 150);
           const backoffMs = AiService.HTTP_BACKOFF_BASE_MS * Math.pow(2, attempt) + jitter;
-          console.log(`[AI] retry ${stage} attempt=${attempt + 1}/${maxRetries} backoff=${backoffMs}ms`);
+          this.logger.warn(`[AI] retry ${stage} attempt=${attempt + 1}/${maxRetries} backoff=${backoffMs}ms — ${msg}`);
           await this._sleep(backoffMs);
         } else if (attempt < maxRetries && isTimeout) {
-          console.log(`[AI] skip retry ${stage} after timeout (${timeoutMs}ms)`);
-          throw error;
+          this.logger.warn(`[AI] skip retry ${stage} after timeout (${timeoutMs}ms) — ${msg}`);
+          throw wrapAiError(stage, msg, error);
         }
       } finally {
         clearTimeout(timeout);
       }
     }
-    throw lastError instanceof Error ? lastError : new Error(String(lastError));
+    const finalMsg = describeErrorChain(lastError);
+    throw wrapAiError(stage, finalMsg, lastError);
   }
 
   /** Extensions audio pour lesquelles le service Python peut transcrire / diariser. */
@@ -418,6 +470,13 @@ export class AiService {
     return 'application/octet-stream';
   }
 
+  private _buildAudioForm(buffer: Buffer, filename: string): FormData {
+    const form = new FormData();
+    const mime = this._mimeFromExt(path.extname(filename));
+    form.append('audio', new Blob([new Uint8Array(buffer)], { type: mime }), filename);
+    return form;
+  }
+
   /**
    * Pipeline WhisperX stable du notebook (POST /api/whisperx_pipeline) :
    * ASR + alignement + diarization pyannote + reconstruction word-level.
@@ -431,11 +490,9 @@ export class AiService {
     if (!this.baseUrl) return null;
     if (!AiService.isAudioSupportedForAi(filename)) return null;
     const url = `${this.baseUrl}/api/whisperx_pipeline`;
-    console.log('[AI] Appel Python whisperx_pipeline:', url, 'fichier:', filename);
+    this.logger.log('[AI] Appel Python whisperx_pipeline:', url, 'fichier:', filename);
     try {
-      const form = new FormData();
-      const mime = this._mimeFromExt(path.extname(filename));
-      form.append('audio', new Blob([new Uint8Array(buffer)], { type: mime }), filename);
+      const form = this._buildAudioForm(buffer, filename);
       form.append('already_preprocessed', 'false');
       if (lang && ['fr', 'en', 'ar'].includes(lang)) form.append('language', lang);
       if (Number.isFinite(opts?.minSpeakers) && (opts!.minSpeakers as number) >= 1) {
@@ -445,7 +502,7 @@ export class AiService {
         form.append('max_speakers', String(opts!.maxSpeakers));
       }
       const timeoutMs = this._resolveWhisperxTimeoutMs(buffer);
-      console.log(
+      this.logger.log(
         '[AI] WhisperX timeout budget:',
         `${Math.round(timeoutMs / 60000)}min`,
         'fichier:',
@@ -459,7 +516,7 @@ export class AiService {
         timeoutMs,
       );
       if (json.ok) {
-        console.log(
+        this.logger.log(
           '[AI] Python whisperx_pipeline OK – language:',
           json.language,
           'segments:',
@@ -470,7 +527,7 @@ export class AiService {
     } catch (e) {
       const err = e instanceof Error ? e.message : String(e);
       const code = e instanceof Error && (e as NodeJS.ErrnoException).code;
-      console.log('[AI] Python whisperx_pipeline exception:', err, code ?? '');
+      this.logger.warn('[AI] Python whisperx_pipeline exception:', err, code ?? '');
       return { ok: false, error: code ? `${err} (${code})` : err };
     }
   }
@@ -488,15 +545,10 @@ export class AiService {
     if (!this.baseUrl) return null;
     if (!AiService.isAudioSupportedForAi(filename)) return null;
     const url = `${this.baseUrl}/api/diarize`;
-    console.log('[AI] Appel Python Diarize:', url, 'fichier:', filename);
+    this.logger.log('[AI] Appel Python Diarize:', url, 'fichier:', filename);
     try {
-      const form = new FormData();
-      const mime = this._mimeFromExt(path.extname(filename));
-      form.append('audio', new Blob([new Uint8Array(buffer)], { type: mime }), filename);
-      form.append(
-        'already_preprocessed',
-        alreadyPreprocessed ? 'true' : 'false',
-      );
+      const form = this._buildAudioForm(buffer, filename);
+      form.append('already_preprocessed', alreadyPreprocessed ? 'true' : 'false');
       if (Number.isFinite(expectedSpeakers) && (expectedSpeakers as number) >= 2) {
         form.append('expected_speakers', String(Math.min(8, Number(expectedSpeakers))));
       }
@@ -506,12 +558,12 @@ export class AiService {
         'diarize',
       );
       if (json.ok) {
-        console.log('[AI] Python Diarize OK – segments:', json.diarization_segments?.length ?? 0);
+        this.logger.log('[AI] Python Diarize OK – segments:', json.diarization_segments?.length ?? 0);
       }
       return json;
     } catch (e) {
       const err = e instanceof Error ? e.message : String(e);
-      console.log('[AI] Python Diarize exception:', err);
+      this.logger.warn('[AI] Python Diarize exception:', err);
       return { ok: false, error: err };
     }
   }
@@ -532,9 +584,7 @@ export class AiService {
     if (!this.baseUrl) return null;
     const url = `${this.baseUrl}/api/audio-artifacts/export`;
     try {
-      const form = new FormData();
-      const mime = this._mimeFromExt(path.extname(params.filename));
-      form.append('audio', new Blob([new Uint8Array(params.wavBuffer)], { type: mime }), params.filename);
+      const form = this._buildAudioForm(params.wavBuffer, params.filename);
       form.append('meeting_id', params.meetingId);
       form.append('storage_dir', params.storageDirAbs);
       form.append('full_wav_basename', params.fullWavBasename);
@@ -547,7 +597,7 @@ export class AiService {
       );
     } catch (e) {
       const err = e instanceof Error ? e.message : String(e);
-      console.log('[AI] export audio artifacts exception:', err);
+      this.logger.warn('[AI] export audio artifacts exception:', err);
       return { ok: false, error: err };
     }
   }
@@ -558,7 +608,7 @@ export class AiService {
   async runStructured(transcript: string, lang: string = 'fr'): Promise<StructuredResponse | null> {
     if (!this.baseUrl || !transcript?.trim()) return null;
     const url = `${this.baseUrl}/structured`;
-    console.log('[AI] Appel Python Structured:', url);
+    this.logger.log('[AI] Appel Python Structured:', url);
     try {
       const json = await this._requestJson<StructuredResponse>(
         url,
@@ -571,7 +621,7 @@ export class AiService {
         0,
       );
       if (json.ok) {
-        console.log(
+        this.logger.log(
           '[AI] Python Structured OK –',
           json.key_points?.length ?? 0, 'points,',
           json.actions?.length ?? 0, 'actions,',
@@ -581,7 +631,7 @@ export class AiService {
       return json;
     } catch (e) {
       const err = e instanceof Error ? e.message : String(e);
-      console.log('[AI] Python Structured exception:', err);
+      this.logger.warn('[AI] Python Structured exception:', err);
       return { ok: false, error: err };
     }
   }
@@ -592,7 +642,7 @@ export class AiService {
   async runSummarize(transcript: string, lang: string = 'fr'): Promise<SummarizeResponse | null> {
     if (!this.baseUrl || !transcript?.trim()) return null;
     const url = `${this.baseUrl}/summarize`;
-    console.log('[AI] Appel Python Summarize:', url);
+    this.logger.log('[AI] Appel Python Summarize:', url);
     try {
       const json = await this._requestJson<SummarizeResponse>(
         url,
@@ -605,7 +655,7 @@ export class AiService {
         0,
       );
       if (json.ok) {
-        console.log(
+        this.logger.log(
           '[AI] Python Summarize OK – model:',
           json.model_used ?? '?',
           ',',
@@ -616,7 +666,7 @@ export class AiService {
       return json;
     } catch (e) {
       const err = e instanceof Error ? e.message : String(e);
-      console.log('[AI] Python Summarize exception:', err);
+      this.logger.warn('[AI] Python Summarize exception:', err);
       return { ok: false, error: err };
     }
   }
@@ -652,7 +702,7 @@ export class AiService {
       );
     } catch (e) {
       const err = e instanceof Error ? e.message : String(e);
-      console.log('[AI] Python meeting_chat exception:', err);
+      this.logger.warn('[AI] Python meeting_chat exception:', err);
       return { ok: false, error: err };
     }
   }
@@ -677,7 +727,7 @@ export class AiService {
         'speaker',
       );
     } catch (e) {
-      console.log('[AI] registerSpeaker exception:', e instanceof Error ? e.message : String(e));
+      this.logger.warn('[AI] registerSpeaker exception:', e instanceof Error ? e.message : String(e));
       return null;
     }
   }
@@ -690,9 +740,7 @@ export class AiService {
     if (!this.baseUrl) return null;
     if (!AiService.isAudioSupportedForAi(filename)) return null;
     try {
-      const form = new FormData();
-      const mime = this._mimeFromExt(path.extname(filename));
-      form.append('audio', new Blob([new Uint8Array(buffer)], { type: mime }), filename);
+      const form = this._buildAudioForm(buffer, filename);
       return await this._requestJson<EnrollSpeakerPreviewResponse>(
         `${this.baseUrl}/api/speakers/enroll/preview`,
         {
@@ -702,7 +750,7 @@ export class AiService {
         'speaker',
       );
     } catch (e) {
-      console.log('[AI] previewEnrollSpeaker exception:', e instanceof Error ? e.message : String(e));
+      this.logger.warn('[AI] previewEnrollSpeaker exception:', e instanceof Error ? e.message : String(e));
       return null;
     }
   }
@@ -716,10 +764,8 @@ export class AiService {
     if (!this.baseUrl) return null;
     if (!AiService.isAudioSupportedForAi(filename)) return null;
     try {
-      const form = new FormData();
-      const mime = this._mimeFromExt(path.extname(filename));
+      const form = this._buildAudioForm(buffer, filename);
       form.append('name', name);
-      form.append('audio', new Blob([new Uint8Array(buffer)], { type: mime }), filename);
       return await this._requestJson<EnrollSpeakerResponse>(
         `${this.baseUrl}/api/speakers/enroll`,
         {
@@ -729,7 +775,7 @@ export class AiService {
         'speaker',
       );
     } catch (e) {
-      console.log('[AI] enrollSpeaker exception:', e instanceof Error ? e.message : String(e));
+      this.logger.warn('[AI] enrollSpeaker exception:', e instanceof Error ? e.message : String(e));
       return null;
     }
   }

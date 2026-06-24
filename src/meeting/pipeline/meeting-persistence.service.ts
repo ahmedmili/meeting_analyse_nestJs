@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { elapsedMs, resolvePersistedMeetingLang } from './meeting-pipeline-helpers.util';
 
@@ -30,7 +31,7 @@ export class MeetingPersistenceService {
   constructor(private readonly prisma: PrismaService) {}
 
   async markMeetingStatus(meetingId: string, aiStatus: string, aiError?: string | null): Promise<void> {
-    const data: Record<string, unknown> = { aiCalled: true, aiStatus };
+    const data: Prisma.MeetingUpdateInput = { aiCalled: true, aiStatus };
     if (aiError !== undefined) {
       data.aiError = aiError;
     } else if (aiStatus === 'processing' || aiStatus === 'queued') {
@@ -39,7 +40,7 @@ export class MeetingPersistenceService {
     await this.prisma.meeting
       .update({
         where: { id: meetingId },
-        data: data as any,
+        data,
       })
       .catch(() => undefined);
   }
@@ -111,7 +112,7 @@ export class MeetingPersistenceService {
       lang,
       body.detected_language as string | undefined,
     );
-    const createData: any = {
+    const createData: Prisma.MeetingUncheckedCreateInput = {
       id: meetingId,
       title: (body.title as string) ?? '',
       file: filename,
@@ -131,7 +132,7 @@ export class MeetingPersistenceService {
       aiCalled: body.ai_called as boolean | undefined,
       aiStatus: body.ai_status as string | undefined,
     };
-    const updateData: any = {
+    const updateData: Prisma.MeetingUncheckedUpdateInput = {
       title: (body.title as string) ?? undefined,
       file: filename,
       participants: String(body.participants ?? ''),

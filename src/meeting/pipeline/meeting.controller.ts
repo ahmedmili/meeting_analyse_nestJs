@@ -20,7 +20,7 @@ import {
 import { FileInterceptor } from '@nestjs/platform-express';
 import type { Prisma } from '@prisma/client';
 import type { Request } from 'express';
-import { ClerkAuthGuard } from '../../auth/clerk-auth.guard';
+import { ClerkAuthGuard, isClerkEnforced } from '../../auth';
 import { existsSync } from 'fs';
 import { unlink } from 'fs/promises';
 import { basename, join } from 'path';
@@ -34,7 +34,12 @@ import {
 } from './meeting-pipeline-helpers.util';
 import { MeetingIngestService } from './meeting-ingest.service';
 import { buildSpeakerListsFromSpeakerInfo } from './meeting-speaker-enrichment.util';
-import { MeetingAccessService, MEETING_STORAGE_DIR } from '../shared';
+import {
+  describeErrorChain,
+  MeetingAccessService,
+  MEETING_STORAGE_DIR,
+  saveMeetingAudioToStorage,
+} from '../shared';
 import type { SpeakerInfo } from '../../ai/ai.service';
 import { MeetingProgressService } from '../progress/meeting-progress.service';
 import { CreateMeetingDto, MeetingChatDto } from './dto/meeting.dto';
@@ -64,8 +69,7 @@ export class MeetingController {
   ) {}
 
   private resolveCreateUserId(req: Request, bodyUserId: string | undefined): string {
-    const secret = process.env.CLERK_SECRET_KEY?.trim();
-    if (secret) {
+    if (isClerkEnforced()) {
       const id = req.authUserId;
       if (!id) {
         throw new UnauthorizedException();
@@ -86,8 +90,7 @@ export class MeetingController {
     if (authUserId) {
       return authUserId;
     }
-    const secret = process.env.CLERK_SECRET_KEY?.trim();
-    if (secret) {
+    if (isClerkEnforced()) {
       throw new UnauthorizedException();
     }
     return (meetingUserId ?? '').trim() || 'default-user';
@@ -115,50 +118,51 @@ export class MeetingController {
     };
   }
 
-  private mapMeetingResponse(meeting: any): Record<string, unknown> {
-    const diarizedRaw = Array.isArray(meeting?.diarizedTranscript)
-      ? meeting.diarizedTranscript
-      : Array.isArray(meeting?.diarized_transcript)
-        ? meeting.diarized_transcript
-        : [];
+  private mapMeetingResponse(meeting: Record<string, unknown> | null | undefined): Record<string, unknown> {
+    const m = (meeting ?? {}) as Record<string, unknown>;
+    const diarizedRaw = (Array.isArray(m['diarizedTranscript'])
+      ? m['diarizedTranscript']
+      : Array.isArray(m['diarized_transcript'])
+        ? m['diarized_transcript']
+        : []) as Array<Record<string, unknown>>;
 
-    const diarizedTranscript = diarizedRaw.map((seg: any) => ({
-      start: seg?.start,
-      end: seg?.end,
-      text: seg?.text,
-      speaker: seg?.speaker,
-      speaker_id: seg?.speaker_id ?? seg?.speaker,
+    const diarizedTranscript = diarizedRaw.map((seg) => ({
+      start: seg?.['start'],
+      end: seg?.['end'],
+      text: seg?.['text'],
+      speaker: seg?.['speaker'],
+      speaker_id: seg?.['speaker_id'] ?? seg?.['speaker'],
     }));
 
-    const speakerInfoRaw = (meeting?.speakerInfo ?? meeting?.speaker_info) as
+    const speakerInfoRaw = (m['speakerInfo'] ?? m['speaker_info']) as
       | Record<string, SpeakerInfo>
       | null
       | undefined;
     const speakerLists = buildSpeakerListsFromSpeakerInfo(speakerInfoRaw);
 
     return {
-      id: meeting?.id,
-      title: meeting?.title,
-      file: meeting?.file,
-      participants: meeting?.participants,
-      lang: meeting?.lang,
-      meetingDate: meeting?.meetingDate,
-      userId: meeting?.userId,
-      categoryId: meeting?.categoryId,
-      summaryModel: meeting?.summaryModel,
-      transcript: meeting?.transcript,
-      detectedLanguage: meeting?.detectedLanguage,
-      transcriptProcessingSeconds: meeting?.transcriptProcessingSeconds,
+      id: m['id'],
+      title: m['title'],
+      file: m['file'],
+      participants: m['participants'],
+      lang: m['lang'],
+      meetingDate: m['meetingDate'],
+      userId: m['userId'],
+      categoryId: m['categoryId'],
+      summaryModel: m['summaryModel'],
+      transcript: m['transcript'],
+      detectedLanguage: m['detectedLanguage'],
+      transcriptProcessingSeconds: m['transcriptProcessingSeconds'],
       diarizedTranscript,
-      speakerInfo: meeting?.speakerInfo ?? null,
-      audioArtifacts: meeting?.audioArtifacts ?? null,
-      overlap: meeting?.overlap ?? null,
-      overlapStrategy: meeting?.overlapStrategy ?? null,
-      summary: meeting?.summary ?? null,
-      structured: meeting?.structured ?? null,
-      aiStatus: meeting?.aiStatus,
-      aiError: (meeting as any)?.aiError ?? null,
-      createdAt: meeting?.createdAt,
+      speakerInfo: m['speakerInfo'] ?? null,
+      audioArtifacts: m['audioArtifacts'] ?? null,
+      overlap: m['overlap'] ?? null,
+      overlapStrategy: m['overlapStrategy'] ?? null,
+      summary: m['summary'] ?? null,
+      structured: m['structured'] ?? null,
+      aiStatus: m['aiStatus'],
+      aiError: m['aiError'] ?? null,
+      createdAt: m['createdAt'],
       unknownSpeakers: speakerLists.unknown_speakers,
       pendingSpeakerMatches: speakerLists.pending_speaker_matches,
     };
@@ -207,9 +211,14 @@ export class MeetingController {
     if (!existsSync(filePath)) throw new NotFoundException('Fichier audio introuvable sur le serveur');
 
     const allowForce = force === 'true' || force === '1';
+    const reprocessingData: Prisma.MeetingUpdateInput = {
+      aiCalled: true,
+      aiStatus: 'processing',
+      aiError: null,
+    };
     const claim = await this.prisma.meeting.updateMany({
       where: { id, NOT: { aiStatus: 'processing' } },
-      data: { aiCalled: true, aiStatus: 'processing', aiError: null } as any,
+      data: reprocessingData,
     });
     if (claim.count === 0) {
       if (!allowForce) {
@@ -217,7 +226,7 @@ export class MeetingController {
       }
       await this.prisma.meeting.update({
         where: { id },
-        data: { aiCalled: true, aiStatus: 'processing', aiError: null } as any,
+        data: reprocessingData,
       });
     }
 
@@ -275,6 +284,34 @@ export class MeetingController {
     const chatUserId = this.resolveChatUserId(req, meeting.userId);
     const res = await this.prisma.meetingChatMessage.deleteMany({
       where: { meetingId: id, userId: chatUserId },
+    });
+    return { ok: true, deleted: res.count };
+  }
+
+  /** DELETE /meeting/:id/chat/after/:messageId — truncates chat from that message onward (for edit & resend). */
+  @Delete(':id/chat/after/:messageId')
+  async truncateChatAfter(
+    @Req() req: Request,
+    @Param('id') id: string,
+    @Param('messageId') messageId: string,
+  ): Promise<{ ok: true; deleted: number }> {
+    const meeting = await this.meetingAccess.getVisibleMeeting<{ id: string; userId: string | null }>(
+      req,
+      id,
+      { select: { id: true, userId: true } },
+    );
+    const chatUserId = this.resolveChatUserId(req, meeting.userId);
+    const target = await this.prisma.meetingChatMessage.findFirst({
+      where: { id: messageId, meetingId: id, userId: chatUserId },
+      select: { id: true, createdAt: true },
+    });
+    if (!target) throw new NotFoundException('Message introuvable');
+    const res = await this.prisma.meetingChatMessage.deleteMany({
+      where: {
+        meetingId: id,
+        userId: chatUserId,
+        createdAt: { gte: target.createdAt },
+      },
     });
     return { ok: true, deleted: res.count };
   }
@@ -419,35 +456,51 @@ export class MeetingController {
       };
     }
 
+    // Audio is the source of truth — persist it to disk BEFORE creating any DB row.
+    // If the WAV conversion or write fails, no orphan meeting row gets created and the client gets a hard error.
+    let savedAudio;
+    try {
+      savedAudio = await saveMeetingAudioToStorage(file.buffer);
+    } catch (error: unknown) {
+      const msg = describeErrorChain(error);
+      console.error(`[MeetingController] Audio save failed for ${meetingId}:`, msg, error);
+      throw new BadRequestException(`Impossible d'enregistrer l'audio : ${msg}`);
+    }
+
+    const upsertCreate: Prisma.MeetingUncheckedCreateInput = {
+      id: meetingId,
+      title: body?.title ?? `Enregistrement ${new Date().toISOString()}`,
+      file: savedAudio.filename,
+      userId: effectiveUserId,
+      categoryId: body?.category_id ?? null,
+      summaryModel: effectiveSummaryModel,
+      meetingDate: body?.meeting_date ?? null,
+      lang: (body?.lang ?? 'auto') || 'auto',
+      aiCalled: true,
+      aiStatus: 'queued',
+      aiError: null,
+    };
+    const upsertUpdate: Prisma.MeetingUpdateInput = {
+      title: body?.title ?? undefined,
+      file: savedAudio.filename,
+      userId: effectiveUserId,
+      categoryId: body?.category_id ?? null,
+      summaryModel: effectiveSummaryModel,
+      meetingDate: body?.meeting_date ?? null,
+      lang: (body?.lang ?? 'auto') || 'auto',
+      aiCalled: true,
+      aiStatus: 'queued',
+      aiError: null,
+    };
     await this.prisma.meeting.upsert({
       where: { id: meetingId },
-      create: {
-        id: meetingId,
-        title: body?.title ?? `Enregistrement ${new Date().toISOString()}`,
-        userId: effectiveUserId,
-        categoryId: body?.category_id ?? null,
-        summaryModel: effectiveSummaryModel,
-        meetingDate: body?.meeting_date ?? null,
-        lang: (body?.lang ?? 'auto') || 'auto',
-        aiCalled: true,
-        aiStatus: 'queued',
-        aiError: null,
-      } as any,
-      update: {
-        title: body?.title ?? undefined,
-        userId: effectiveUserId,
-        categoryId: body?.category_id ?? null,
-        summaryModel: effectiveSummaryModel,
-        meetingDate: body?.meeting_date ?? null,
-        lang: (body?.lang ?? 'auto') || 'auto',
-        aiCalled: true,
-        aiStatus: 'queued',
-        aiError: null,
-      } as any,
+      create: upsertCreate,
+      update: upsertUpdate,
     });
 
     void this.meetingIngest.ingestFromUpload({
       file,
+      preparedAudio: savedAudio,
       effectiveUserId,
       effectiveSummaryModel,
       title: body?.title ?? '',
@@ -464,11 +517,11 @@ export class MeetingController {
         capture_sample_rate: body?.capture_sample_rate,
       },
     }).catch(async (error: unknown) => {
-      const msg = error instanceof Error ? error.message : String(error);
+      const msg = describeErrorChain(error);
       await this.prisma.meeting
         .update({
           where: { id: meetingId },
-          data: { aiCalled: true, aiStatus: 'error', aiError: msg.slice(0, 4000) } as any,
+          data: { aiCalled: true, aiStatus: 'error', aiError: msg.slice(0, 4000) } satisfies Prisma.MeetingUpdateInput,
         })
         .catch(() => undefined);
       this.meetingProgress.emit(meetingId, {
@@ -476,7 +529,7 @@ export class MeetingController {
         message: `Le traitement en arrière-plan a échoué : ${msg}`,
         done: true,
       });
-      console.error(`[MeetingController] Background ingest failed for ${meetingId}:`, msg);
+      console.error(`[MeetingController] Background ingest failed for ${meetingId}:`, msg, error);
     });
 
     return {

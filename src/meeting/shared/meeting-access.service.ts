@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 import type { Request } from 'express';
 import { PrismaService } from '../../prisma/prisma.service';
 import { assertMeetingVisibleToRequester } from './utils';
@@ -7,19 +8,19 @@ import { assertMeetingVisibleToRequester } from './utils';
 export class MeetingAccessService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async getVisibleMeeting<T extends object = any>(
+  async getVisibleMeeting<T = NonNullable<Awaited<ReturnType<PrismaService['meeting']['findUnique']>>>>(
     req: Request,
     id: string,
-    options: Omit<Parameters<PrismaService['meeting']['findUnique']>[0], 'where'> = {},
+    options: Omit<Prisma.MeetingFindUniqueArgs, 'where'> = {},
   ): Promise<T> {
     const meeting = await this.prisma.meeting.findUnique({
       ...options,
       where: { id },
-    } as any);
+    });
     if (!meeting) {
       throw new NotFoundException(`Réunion introuvable : ${id}`);
     }
     assertMeetingVisibleToRequester(req, (meeting as { userId?: string | null }).userId);
-    return meeting as T;
+    return meeting as unknown as T;
   }
 }

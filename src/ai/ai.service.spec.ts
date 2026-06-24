@@ -118,7 +118,7 @@ describe('AiService timeout behavior', () => {
     );
   });
 
-  it('polls a meeting pipeline job status from the Python jobs API', async () => {
+  it('polls a meeting pipeline job status from the Python jobs API (lite)', async () => {
     const service = new AiService() as any;
     Object.defineProperty(service, 'baseUrl', { get: () => 'http://127.0.0.1:8000' });
     service._requestJson = jest.fn().mockResolvedValue({
@@ -134,11 +134,11 @@ describe('AiService timeout behavior', () => {
     expect(out?.state).toBe('PROGRESS');
     expect(out?.step).toBe('whisperx');
     expect(service._requestJson).toHaveBeenCalledWith(
-      'http://127.0.0.1:8000/api/jobs/celery-job-1',
+      'http://127.0.0.1:8000/api/jobs/celery-job-1?lite=1',
       { method: 'GET' },
-      'health',
-      0,
-      10000,
+      'job_status',
+      2,
+      60000,
     );
   });
 });

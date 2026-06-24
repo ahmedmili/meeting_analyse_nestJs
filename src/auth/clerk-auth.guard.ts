@@ -9,6 +9,11 @@ import { verifyToken } from '@clerk/backend';
 import type { Request } from 'express';
 import { IS_PUBLIC_KEY } from './public.decorator';
 
+/** Returns true when Clerk authentication is active (CLERK_SECRET_KEY is set). */
+export function isClerkEnforced(): boolean {
+  return !!(process.env.CLERK_SECRET_KEY ?? '').trim();
+}
+
 /**
  * If `CLERK_SECRET_KEY` is set, requires `Authorization: Bearer <session token>`
  * and sets `req.authUserId` (Clerk user id) after verification.

@@ -4,6 +4,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { createHmac, timingSafeEqual } from 'crypto';
+import { isClerkEnforced } from '../../auth';
 
 /**
  * Short-lived signed tokens for opening the meeting progress SSE stream
@@ -16,8 +17,7 @@ export class MeetingProgressTokenService {
     if (force === 'true') return true;
     if (force === 'false') return false;
     const isProd = (process.env.NODE_ENV ?? '').toLowerCase() === 'production';
-    const hasClerk = !!(process.env.CLERK_SECRET_KEY ?? '').trim();
-    return isProd || hasClerk;
+    return isProd || isClerkEnforced();
   }
 
   getSecret(): string {

@@ -82,6 +82,7 @@ export async function enrichSpeakersAfterDiarization(
   for (const [spkId, info] of Object.entries(speakerInfo)) {
     const vPipe = info.voice_embedding_pipeline ?? null;
     const vTier = voiceTierFromPipeline(vPipe);
+    if (info.identity_mode === 'user_confirmed') continue;
     const identityMode =
       info.identity_mode === 'auto_assign' ||
       info.identity_mode === 'suggest' ||
@@ -133,6 +134,8 @@ export function buildSpeakerListsFromSpeakerInfo(
   for (const [spkId, spk] of Object.entries(info)) {
     const vPipe = spk.voice_embedding_pipeline ?? null;
     const vTier = voiceTierFromPipeline(vPipe);
+    // Skip speakers already confirmed by the user — no action needed.
+    if (spk.identity_mode === 'user_confirmed') continue;
     if (spk.name) {
       pending_speaker_matches.push({
         speaker_id: spkId,

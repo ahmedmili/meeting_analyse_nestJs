@@ -8,8 +8,9 @@ import {
 } from '@nestjs/common';
 import type { Request } from 'express';
 import { Prisma } from '@prisma/client';
-import { ClerkAuthGuard } from '../../auth/clerk-auth.guard';
+import { ClerkAuthGuard, isClerkEnforced } from '../../auth';
 import { PrismaService } from '../../prisma/prisma.service';
+
 
 @UseGuards(ClerkAuthGuard)
 @Controller('meetings')
@@ -28,12 +29,11 @@ export class MeetingsController {
     const limit = Math.min(Math.max(parseInt(limitQuery ?? '10', 10) || 10, 1), 100);
     const skip = (page - 1) * limit;
 
-    const secret = process.env.CLERK_SECRET_KEY?.trim();
     const authId = req.authUserId;
 
     let where: Prisma.MeetingWhereInput = {};
 
-    if (secret) {
+    if (isClerkEnforced()) {
       if (!authId) {
         throw new UnauthorizedException();
       }
@@ -77,14 +77,14 @@ export class MeetingsController {
           aiError: true,
           transcript: true,
           createdAt: true,
-        } as any,
+        },
       }),
     ]);
 
     const mappedItems = items.map((m) => ({
       ...m,
       transcript: undefined,
-      hasIaContent: Boolean(String((m as any).transcript ?? '').trim()),
+      hasIaContent: Boolean(String(m.transcript ?? '').trim()),
     }));
 
     return {
